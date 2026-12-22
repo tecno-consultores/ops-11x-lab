@@ -1,0 +1,155 @@
+{
+  "$schema": "https://calm.finos.org/release/1.2/meta/calm.json",
+  "metadata": [
+    {
+      "qa-11x": {
+        "standard": "QA-11X v3.24",
+        "version": "1.0.0",
+        "project": "ops-11x-lab",
+        "tier": "enterprise",
+        "owner": "Tecno Consultores"
+      }
+    }
+  ],
+  "unique-id": "ops-11x-lab-architecture",
+  "name": "ops-11x-lab Ground-Truth Verification Architecture",
+  "description": "Zero-footprint offline Ground-Truth laboratory exercising ops-11x (:ro) across 6 adversarial scenarios: virgin stateless deploy, signed stateful deploy with DR receipt, Cosign/HMAC forgery fail-closed, DR self-attestation rejection, synthetic digest/IaC trap, and pinned Dockerfile + drift SSRF.",
+  "nodes": [
+    {
+      "unique-id": "lab-orchestrator",
+      "node-type": "actor",
+      "name": "Host Bash Rule-Zero Orchestrator",
+      "description": "Serialized host runner enforcing QA_MAX_CONCURRENT_CONTAINERS=1 and Dual-UX JSON output.",
+      "interfaces": [
+        {
+          "unique-id": "cli-runner"
+        }
+      ]
+    },
+    {
+      "unique-id": "ephemeral-verifier",
+      "node-type": "service",
+      "name": "Ephemeral Non-Root Python Verifier",
+      "description": "Read-only non-root Python 3.15 container running harness/verify-lab.py against ../ops-11x:ro.",
+      "interfaces": [
+        {
+          "unique-id": "verifier-exec"
+        },
+        {
+          "unique-id": "upstream-ro-mount"
+        },
+        {
+          "unique-id": "sandbox-rw-mount"
+        }
+      ]
+    },
+    {
+      "unique-id": "upstream-ops11x",
+      "node-type": "system",
+      "name": "Sibling ops-11x Repository (:ro)",
+      "description": "Immutable read-only mount of ../ops-11x with .env* masked via /dev/null.",
+      "interfaces": [
+        {
+          "unique-id": "posix-ro"
+        }
+      ]
+    },
+    {
+      "unique-id": "disposable-sandbox",
+      "node-type": "database",
+      "name": "Disposable /tmp/ops-11x-lab-sandbox",
+      "description": "Ephemeral topologies, receipts, attestations, and 0600 logs purged by clean-sandbox.sh.",
+      "interfaces": [
+        {
+          "unique-id": "posix-tmp"
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "unique-id": "rel-orch-verifier",
+      "description": "Orchestrator spawns single pinned non-root container.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "lab-orchestrator",
+            "interfaces": [
+              "cli-runner"
+            ]
+          },
+          "destination": {
+            "node": "ephemeral-verifier",
+            "interfaces": [
+              "verifier-exec"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-verifier-upstream",
+      "description": "Verifier imports ops-11x engine directly from :ro upstream mount.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "ephemeral-verifier",
+            "interfaces": [
+              "upstream-ro-mount"
+            ]
+          },
+          "destination": {
+            "node": "upstream-ops11x",
+            "interfaces": [
+              "posix-ro"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-verifier-sandbox",
+      "description": "Verifier stores ephemeral fixtures strictly in /tmp sandbox.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "ephemeral-verifier",
+            "interfaces": [
+              "sandbox-rw-mount"
+            ]
+          },
+          "destination": {
+            "node": "disposable-sandbox",
+            "interfaces": [
+              "posix-tmp"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "controls": {
+    "rule-zero-isolation": {
+      "description": "Non-root, read-only rootfs, cap_drop ALL, network none, 0 docker.sock.",
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "ops-11x-lab:rule-zero-isolation"
+          }
+        }
+      ]
+    },
+    "zero-footprint-ro": {
+      "description": "Upstream repo mounted :ro with .env* permission guard and /dev/null masking.",
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "ops-11x-lab:zero-footprint-ro"
+          }
+        }
+      ]
+    }
+  }
+}

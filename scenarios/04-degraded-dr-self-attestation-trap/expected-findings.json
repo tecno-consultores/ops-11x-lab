@@ -1,0 +1,1 @@
+{"schema_version":"1.0.0","scenario":"04-degraded-dr-self-attestation-trap","target":"ops-11x","expected_status":"PASS"}
