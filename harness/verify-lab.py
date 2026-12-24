@@ -20,8 +20,11 @@ from engine._deploy_crypto import compute_attestation_hmac, compute_attestation_
 from engine._deploy_sidecars import is_hmac_required, verify_optional_cosign_bundle  # noqa: E402
 from engine._drift_ssrf import DriftAuditError, validate_safe_ro_url  # noqa: E402
 from engine.audit_hardening import audit_workspace  # noqa: E402
+from engine.bootstrap_ops import BootstrapOptions, bootstrap_workspace  # noqa: E402
 from engine.deploy_gate import DeployGateRequest, evaluate_deploy_gate  # noqa: E402
+from engine.inspect_topology import inspect_workspace_topology  # noqa: E402
 from engine.runbook_gen import generate_release_runbook  # noqa: E402
+from engine.verify_deploy import VerifyDeployOptions, verify_deployment  # noqa: E402
 
 REAL_DIGEST_A = "sha256:85751f9af446c134c026868b32e38a75e1819ed0c7e51f35d3bef46cac344569"
 REAL_DIGEST_B = "sha256:0bec5531d169bbc5b78b3aee763870c6faef0faf4723aef985a1bfeeb9eac2fa"
@@ -234,6 +237,166 @@ def scenario_06_dockerfile_and_drift_ssrf() -> None:
             raise AssertionError(f"Drift SSRF was NOT blocked: {bad_url}")
 
 
+def scenario_07_v200_simplified_hybrid_stack() -> None:
+    d = SANDBOX / "07-v200-simplified-hybrid-stack-and-verify-deploy"
+    # 1. Retired Ansible/Semaphore & Proxmox OpenTofu blueprints remain absent
+    assert not (UPSTREAM / "blueprints/ansible-semaphore").exists()
+    assert not (UPSTREAM / "blueprints/opentofu/modules/proxmox").exists()
+    df = (UPSTREAM / "docker/base-ops-11x/Dockerfile").read_text(encoding="utf-8")
+    assert "ansible-core" not in df and "ansible-lint" not in df
+
+    # 2. Cloud-init native DEB822 myapt templates exist with pinned Launchpad PPA fingerprint
+    for cloud in ("aws", "azure"):
+        tpl = (
+            UPSTREAM
+            / f"blueprints/opentofu/modules/{cloud}/cloud-init-deb822-myapt.yaml.tftpl"
+        ).read_text(encoding="utf-8")
+        vars_tf = (
+            UPSTREAM / f"blueprints/opentofu/modules/{cloud}/variables.tf"
+        ).read_text(encoding="utf-8")
+        assert "Signed-By: /etc/apt/keyrings/sinfallas-stuff.asc" in tpl
+        assert "${ppa_key_fingerprint}" in tpl
+        assert "6CBDF4AC1D98F36A67068B77AF4A89A7FBBEBFF2" in vars_tf
+        assert "software-properties-common" not in tpl
+        assert "add-apt-repository" not in tpl
+
+    # 3. GitHub Actions CD workflows exist with SHA-pinned uses, persist-credentials: false & production gate
+    gh_build = (
+        UPSTREAM / "blueprints/github-cd-workflows/profile-a-ghcr.yml"
+    ).read_text(encoding="utf-8")
+    assert "persist-credentials: false" in gh_build
+    assert "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09" in gh_build
+    gh_deploy = (
+        UPSTREAM / "blueprints/github-cd-workflows/deploy-ssh-forced-command.yml"
+    ).read_text(encoding="utf-8")
+    assert "environment: production" in gh_deploy
+    assert "runs-on: ubuntu-latest" in gh_deploy
+    assert "self-hosted" in gh_deploy
+    assert "StrictHostKeyChecking=yes" in gh_deploy
+
+    # 4. Bootstrap v2.0.0: Proxmox -> mcp-proxmox-rest + GitHub Actions CD (no backend-gitlab.tf)
+    gh_ws = d / "ws-github-proxmox"
+    gh_res = bootstrap_workspace(
+        gh_ws,
+        BootstrapOptions(
+            client="acme-lan",
+            provider="proxmox",
+            profile="ghcr",
+            forge="github_actions",
+            dry_run=False,
+        ),
+    )
+    assert gh_res["provisioner"] == "mcp-proxmox-rest"
+    assert (gh_ws / ".github/workflows/ops-11x-deploy.yml").is_file()
+    assert not (gh_ws / "opentofu/backend-gitlab.tf").exists()
+    topo_info = inspect_workspace_topology(gh_ws)
+    assert topo_info["provisioner"] == "mcp-proxmox-rest"
+
+    # 5. Bootstrap v2.0.0: GitLab CI standalone mode (no remote include component)
+    gl_ws = d / "ws-gitlab-standalone"
+    bootstrap_workspace(
+        gl_ws,
+        BootstrapOptions(
+            client="acme-gl",
+            provider="ssh_existing",
+            profile="gitlab_registry",
+            forge="gitlab_ci",
+            ci_mode="standalone",
+            dry_run=False,
+        ),
+    )
+    gl_ci = (gl_ws / ".gitlab-ci.yml").read_text(encoding="utf-8")
+    assert "include:" not in gl_ci and "component:" not in gl_ci
+
+    # 6. Read-only verify-deploy PASS (<=2 KB JSON) and FAIL (fail-closed)
+    topo_path = gh_ws / "client-topology.yaml"
+    obs_pass = d / "observed-pass.json"
+    obs_pass.write_text(
+        json.dumps(
+            {
+                "containers": [
+                    {
+                        "name": "acme-web",
+                        "status": "running",
+                        "health": "healthy",
+                        "restart_count": 0,
+                        "image_digest": REAL_DIGEST_A,
+                    }
+                ],
+                "rollback_digest": REAL_DIGEST_B,
+                "http": {
+                    "status_code": 200,
+                    "tls_version": "TLSv1.3",
+                    "cert_days_remaining": 60,
+                    "headers": {
+                        "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+                        "X-Content-Type-Options": "nosniff",
+                        "X-Frame-Options": "DENY",
+                    },
+                },
+                "listening_ports": ["127.0.0.1:5432", "0.0.0.0:443"],
+                "backup_evidence": {"pbs_backup_coverage": {"covered": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    v_pass = verify_deployment(
+        VerifyDeployOptions(
+            topology_path=topo_path,
+            app="acme-web",
+            expected_digest=REAL_DIGEST_A,
+            observed_file=obs_pass,
+        )
+    )
+    assert v_pass["verdict"] == "PASS", v_pass
+    assert v_pass["live_mutations_executed"] == 0
+    assert len(json.dumps(v_pass, separators=(",", ":")).encode("utf-8")) <= 2048
+
+    obs_fail = d / "observed-fail.json"
+    obs_fail.write_text(
+        json.dumps(
+            {
+                "containers": [
+                    {
+                        "name": "acme-web",
+                        "status": "restarting",
+                        "health": "unhealthy",
+                        "restart_count": 3,
+                        "image_digest": REAL_DIGEST_B,
+                    }
+                ],
+                "http": {
+                    "status_code": 503,
+                    "tls_version": "TLSv1.1",
+                    "cert_days_remaining": 3,
+                    "headers": {},
+                },
+                "listening_ports": ["0.0.0.0:5432"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    v_fail = verify_deployment(
+        VerifyDeployOptions(
+            topology_path=topo_path,
+            app="acme-web",
+            expected_digest=REAL_DIGEST_A,
+            observed_file=obs_fail,
+        )
+    )
+    assert v_fail["verdict"] == "FAIL"
+    assert len(v_fail["blockers"]) >= 6
+
+    # 7. Frozen contracts integrity (v1.0.0, v1.1.0 preserved + v2.0.0 with 9 MCP tools)
+    assert (UPSTREAM / "contracts/v1.0.0-freeze.json").is_file()
+    assert (UPSTREAM / "contracts/v1.1.0-freeze.json").is_file()
+    freeze_v2 = json.loads(
+        (UPSTREAM / "contracts/v2.0.0-freeze.json").read_text(encoding="utf-8")
+    )
+    assert freeze_v2["mcp_tools_ceiling"] == 9
+    assert "verify_live_deployment" in freeze_v2["mcp_tools"]
+
+
 SCENARIOS = [
     ("01-virgin-stateless-topology", scenario_01_virgin),
     ("02-nominal-signed-stateful-deploy", scenario_02_nominal_signed),
@@ -241,6 +404,10 @@ SCENARIOS = [
     ("04-degraded-dr-self-attestation-trap", scenario_04_dr_self_attestation),
     ("05-synthetic-digest-and-iac-hardening-trap", scenario_05_synthetic_digest_and_iac),
     ("06-dockerfile-tofu-and-drift-ssrf-trap", scenario_06_dockerfile_and_drift_ssrf),
+    (
+        "07-v200-simplified-hybrid-stack-and-verify-deploy",
+        scenario_07_v200_simplified_hybrid_stack,
+    ),
 ]
 
 

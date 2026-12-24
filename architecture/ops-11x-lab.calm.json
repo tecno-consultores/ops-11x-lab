@@ -4,7 +4,7 @@
     {
       "qa-11x": {
         "standard": "QA-11X v3.24",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "project": "ops-11x-lab",
         "tier": "enterprise",
         "owner": "Tecno Consultores"
@@ -13,7 +13,7 @@
   ],
   "unique-id": "ops-11x-lab-architecture",
   "name": "ops-11x-lab Ground-Truth Verification Architecture",
-  "description": "Zero-footprint offline Ground-Truth laboratory exercising ops-11x (:ro) across 6 adversarial scenarios: virgin stateless deploy, signed stateful deploy with DR receipt, Cosign/HMAC forgery fail-closed, DR self-attestation rejection, synthetic digest/IaC trap, and pinned Dockerfile + drift SSRF.",
+  "description": "Zero-footprint offline Ground-Truth laboratory exercising ops-11x (:ro) across 7 adversarial scenarios: virgin stateless deploy, signed stateful deploy with DR receipt, Cosign/HMAC forgery fail-closed, DR self-attestation rejection, synthetic digest/IaC trap, pinned Dockerfile + drift SSRF, and v2.0.0 simplified hybrid stack + verify-deploy.",
   "nodes": [
     {
       "unique-id": "lab-orchestrator",
