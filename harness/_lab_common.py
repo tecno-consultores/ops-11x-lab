@@ -76,7 +76,9 @@ def scoped_env(overrides: dict[str, str | None]) -> Iterator[None]:
 
 def fresh_work_dir(scenario_name: str) -> Path:
     work = SANDBOX / scenario_name / "work"
-    if work.exists() or work.is_symlink():
+    if work.is_symlink() or work.is_file():
+        work.unlink()
+    elif work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True, exist_ok=True)
     return work
@@ -289,7 +291,7 @@ def scenario_02_nominal_signed(work: Path, manifest: dict[str, Any]) -> None:
 
 
 def _check_forged_hmac_and_cosign_gate(
-    work: Path, topo: Path, expected_verdict: str
+    work: Path, topo: Path, expected_verdict: str, expected_cosign_err: str
 ) -> None:
     real_key = secrets.token_hex(24)
     forged_att = write_attestation(
@@ -340,8 +342,8 @@ def _check_forged_hmac_and_cosign_gate(
     )
     cosign_blockers = " ".join(v_cosign.get("blockers", []))
     expect(
-        "Cosign" in cosign_blockers,
-        f"Expected Cosign blocker in evaluate_deploy_gate, got: {cosign_blockers!r}",
+        expected_cosign_err in cosign_blockers,
+        f"Expected Cosign error {expected_cosign_err!r}, got: {cosign_blockers!r}",
     )
 
 
@@ -375,7 +377,7 @@ def scenario_03_cosign_and_hmac_forgery(work: Path, manifest: dict[str, Any]) ->
             f"Expected run_cosign_verify_blob error {expected_err!r}, got: {err!r}",
         )
         _check_forged_hmac_and_cosign_gate(
-            work, topo, str(manifest["expected_verdict"])
+            work, topo, str(manifest["expected_verdict"]), expected_err
         )
 
     unsigned_att = write_attestation(work, hmac_key=None)
@@ -402,6 +404,11 @@ def scenario_03_cosign_and_hmac_forgery(work: Path, manifest: dict[str, Any]) ->
             verdict["verdict"] == manifest["expected_verdict"],
             f"Unsigned production attestation must fail closed: {verdict}",
         )
+        unsigned_blockers = " ".join(verdict.get("blockers", []))
+        expect(
+            "HMAC" in unsigned_blockers,
+            f"Expected HMAC blocker on unsigned production att: {unsigned_blockers!r}",
+        )
 
 
 def _assert_dr_blocked(
@@ -425,6 +432,10 @@ def scenario_04_dr_self_attestation(work: Path, manifest: dict[str, Any]) -> Non
     att = write_attestation(work, key)
     expected_verdict = str(manifest["expected_verdict"])
     substrings: list[str] = list(manifest["expected_blocker_substrings"])
+    expect(
+        len(substrings) == 3,
+        f"Scenario 04 requires 3 expected_blocker_substrings, got {len(substrings)}",
+    )
 
     _assert_dr_blocked(
         DeployGateRequest(

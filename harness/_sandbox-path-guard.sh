@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Shared path containment, ownership, sentinel, and anti-symlink guards for QA-11X Ground-Truth Lab.
+# Shared path containment, ownership, sentinel, lock-path, and anti-symlink guards for QA-11X Ground-Truth Lab.
 
 # shellcheck disable=SC2034
 SANDBOX_SENTINEL=".ops-11x-lab-sandbox"
@@ -9,7 +9,7 @@ LOG_DIR_SENTINEL=".ops-11x-lab-logs"
 
 _has_unsafe_path_syntax() {
   local raw="$1"
-  if [ -z "${raw}" ] || [[ "${raw}" == *$'\n'* ]] || [[ "${raw}" == *$'\r'* ]] || [[ "${raw}" != /* ]] || [[ "${raw}" == *".."* ]] || [[ "${raw}" == *"/./"* ]] || [[ "${raw}" == *"/." ]]; then
+  if [ -z "${raw}" ] || [[ "${raw}" == *$'\n'* ]] || [[ "${raw}" == *$'\r'* ]] || [[ "${raw}" != /* ]] || [[ "${raw}" == *".."* ]] || [[ "${raw}" == *"/./"* ]] || [[ "${raw}" == *"/." ]] || [[ "${raw}" == *":"* ]]; then
     return 0
   fi
   if [[ "${raw}" =~ [[:cntrl:]] ]]; then
@@ -101,10 +101,13 @@ ensure_secure_dir() {
       echo "ERROR: ${label} must be owned by current user: '${target}'" >&2
       return 1
     fi
-    # Anti-sentinel-hijack: refuse to claim a pre-existing non-empty foreign directory
+    # Anti-sentinel-hijack: fail closed if pre-existing dir is unreadable or non-empty without valid sentinel
     if [ -n "${sentinel}" ] && ! verify_lab_sentinel "${target}" "${sentinel}"; then
       local entries
-      entries="$(ls -A "${target}" 2>/dev/null || true)"
+      if ! entries="$(ls -A "${target}" 2>/dev/null)"; then
+        echo "ERROR: Refusing unreadable pre-existing ${label}: '${target}'" >&2
+        return 1
+      fi
       if [ -n "${entries}" ]; then
         echo "ERROR: Refusing to plant sentinel in pre-existing non-empty ${label}: '${target}'" >&2
         return 1
@@ -256,7 +259,6 @@ validate_log_dir_dest() {
     return 1
   fi
 
-  # Normalize /tmp/* onto canon_tmp before checking symlink segments (handles /tmp -> /private/tmp)
   local walk_base="/" walk_rel="${norm#/}"
   if [[ "${norm}" == /tmp/* ]]; then
     walk_base="${canon_tmp}"
@@ -299,12 +301,80 @@ validate_log_dir_dest() {
     _check_no_symlink_segments "${canon_existing}" "${suffix#/}" "${label}" "${raw}" || return 1
   fi
 
-  # Enforce Zero-Footprint: strictly outside lab_root and upstream_abs
   assert_disjoint_paths "${resolved}" "${canon_lab}" "${label}" "lab repo" || return 1
   assert_disjoint_paths "${norm}" "${lab_root}" "${label}" "lab repo" || return 1
   if [ -n "${canon_up}" ]; then
     assert_disjoint_paths "${resolved}" "${canon_up}" "${label}" "upstream repo" || return 1
     assert_disjoint_paths "${norm}" "${upstream_abs}" "${label}" "upstream repo" || return 1
+  fi
+
+  printf -v "${out_var}" '%s' "${resolved}"
+}
+
+# Usage: validate_lock_file_dest <raw_path> <lab_root> <upstream_abs> <out_var>
+# Enforces Zero-Footprint: lock file must live strictly under /tmp/, outside both repos, with no symlink ancestors/leaf.
+validate_lock_file_dest() {
+  local raw="$1"
+  local lab_root="$2"
+  local upstream_abs="$3"
+  local out_var="$4"
+  local label="lock file"
+
+  if _has_unsafe_path_syntax "${raw}"; then
+    echo "ERROR: Refusing unsafe ${label}: '${raw}'" >&2
+    return 1
+  fi
+
+  local norm
+  norm="$(_normalize_abs_path "${raw}")"
+  local canon_tmp canon_lab canon_up=""
+  canon_tmp="$(cd -P /tmp && pwd)" || return 1
+  canon_lab="$(cd -P "${lab_root}" && pwd)" || return 1
+  if [ -d "${upstream_abs}" ]; then
+    canon_up="$(cd -P "${upstream_abs}" && pwd)" || return 1
+  else
+    canon_up="$(_normalize_abs_path "${upstream_abs}")"
+  fi
+
+  local rel_tail=""
+  if [[ "${norm}" == /tmp/* ]]; then
+    rel_tail="${norm#/tmp/}"
+  elif [[ "${norm}" == "${canon_tmp}/"* ]]; then
+    rel_tail="${norm#"${canon_tmp}/"}"
+  else
+    echo "ERROR: ${label} must live under /tmp/: '${norm}'" >&2
+    return 1
+  fi
+
+  if [ -z "${rel_tail}" ] || [[ "${rel_tail}" != *.lock ]]; then
+    echo "ERROR: ${label} must end with '.lock' under /tmp/: '${raw}'" >&2
+    return 1
+  fi
+
+  _check_no_symlink_segments "${canon_tmp}" "${rel_tail}" "${label}" "${raw}" || return 1
+
+  local resolved="${canon_tmp}/${rel_tail}"
+  local parent="${resolved%/*}"
+  if [ ! -d "${parent}" ] || [ -L "${parent}" ]; then
+    echo "ERROR: Parent directory of ${label} must be an existing non-symlink directory: '${parent}'" >&2
+    return 1
+  fi
+  local canon_parent
+  canon_parent="$(cd -P "${parent}" && pwd)" || return 1
+  if [ "${canon_parent}" != "${canon_tmp}" ] && [[ "${canon_parent}" != "${canon_tmp}/"* ]]; then
+    echo "ERROR: Resolved ${label} escapes ${canon_tmp}: '${canon_parent}'" >&2
+    return 1
+  fi
+  if [ -e "${resolved}" ] || [ -L "${resolved}" ]; then
+    if [ -L "${resolved}" ] || [ ! -f "${resolved}" ] || [ ! -O "${resolved}" ]; then
+      echo "ERROR: Existing ${label} must be an owned regular non-symlink file: '${resolved}'" >&2
+      return 1
+    fi
+  fi
+
+  assert_disjoint_paths "${resolved}" "${canon_lab}" "${label}" "lab repo" || return 1
+  if [ -n "${canon_up}" ]; then
+    assert_disjoint_paths "${resolved}" "${canon_up}" "${label}" "upstream repo" || return 1
   fi
 
   printf -v "${out_var}" '%s' "${resolved}"

@@ -29,6 +29,7 @@ source "${SCRIPT_DIR}/_sandbox-path-guard.sh"
 
 UPSTREAM_ABS="$(cd -P "${UPSTREAM_DIR}" 2>/dev/null && pwd || printf '%s' "${UPSTREAM_DIR}")"
 SANDBOX_ABS=""
+LOCK_FILE_ABS=""
 declare -a VERIFIED_ENV_RELS=()
 RULE_ZERO_VERIFIED=0
 
@@ -47,8 +48,8 @@ Usage: ./harness/run-lab.sh [global-options] <command> [options] [--json]
 Global options (QA-AI-TOKEN-ECON-01):
   -q, --quiet            Pass-Quiet / Fail-Verbose mode
   --json                 Minified JSON on stdout (<=2KB PASS, <=8KB FAIL, 0 ANSI)
-  --tail <N>             Trailing lines shown on failure (1..500, default: 40)
-  --log-dir <dir>        Custom host log directory strictly outside lab, upstream & sandbox (mode 0700)
+  --tail <N>             Trailing lines shown on failure in -q/--json mode (1..500, default: 40)
+  --log-dir <dir>        Custom host log directory for -q/--json strictly outside lab, upstream & sandbox (mode 0700)
 
 Commands:
   sandbox [--scenario <name>]   Copy immutable scenarios into disposable 0700 sandbox
@@ -140,7 +141,7 @@ assert_rule_zero() {
     echo "ERROR: Rule Zero requires QA_MAX_CONCURRENT_CONTAINERS=1 (got '${QA_MAX_CONCURRENT_CONTAINERS}')." >&2
     return 2
   fi
-  if ! [[ "${QA_PYTHON_IMAGE}" =~ @sha256:[0-9a-f]{64}$ ]]; then
+  if ! [[ "${QA_PYTHON_IMAGE}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$ ]]; then
     echo "ERROR: Container image must be pinned by @sha256:<64-hex> digest (got '${QA_PYTHON_IMAGE}')." >&2
     return 2
   fi
@@ -154,8 +155,8 @@ assert_rule_zero() {
   for rel in "${VERIFIED_ENV_RELS[@]+"${VERIFIED_ENV_RELS[@]}"}"; do
     envf="${UPSTREAM_ABS}/${rel}"
     mode="$(stat -c '%a' "${envf}" 2>/dev/null || echo '777')"
-    if ! [[ "${mode}" =~ ^[0-7]{1,4}$ ]] || (((8#${mode} & 0177) != 0)); then
-      echo "ERROR [SEC-01]: Upstream secret file '${envf}' has insecure mode ${mode} (expected <=0600)." >&2
+    if ! [[ "${mode}" =~ ^[0-7]{1,4}$ ]] || (((8#${mode} & 07177) != 0)); then
+      echo "ERROR [SEC-01]: Upstream secret file '${envf}' has insecure mode ${mode} (expected <=0600, no special bits)." >&2
       return 2
     fi
   done
@@ -168,53 +169,64 @@ resolve_sandbox() {
   fi
 }
 
-run_verifier() {
-  assert_rule_zero || return $?
-  resolve_sandbox || return $?
-  ensure_secure_dir "${SANDBOX_ABS}" "sandbox destination" "${SANDBOX_SENTINEL}" || return 2
+resolve_lock_file() {
+  if [ -z "${LOCK_FILE_ABS}" ]; then
+    validate_lock_file_dest "${LOCK_FILE}" "${LAB_ROOT}" "${UPSTREAM_ABS}" LOCK_FILE_ABS || return 2
+  fi
+}
 
+# Serialize sandbox mutation, container runs, and cleanup via non-blocking flock opened append-only (never O_TRUNC, never unlinked).
+run_locked_command() {
+  resolve_lock_file || return $?
+  (
+    umask 0077
+    exec 9>>"${LOCK_FILE_ABS}"
+    chmod 0600 "${LOCK_FILE_ABS}" 2>/dev/null || true
+    if ! flock -n 9; then
+      echo "ERROR: Rule Zero concurrency lock active (QA_MAX_CONCURRENT_CONTAINERS=1): '${LOCK_FILE_ABS}'." >&2
+      exit 2
+    fi
+    case "$1" in
+      sandbox) _do_sandbox ;;
+      scenario) _do_scenario ;;
+      all) _do_all ;;
+      clean) _do_clean ;;
+      *) exit 2 ;;
+    esac
+  )
+}
+
+run_verifier_locked() {
   local -a env_masks=()
   local rel
   for rel in "${VERIFIED_ENV_RELS[@]+"${VERIFIED_ENV_RELS[@]}"}"; do
     env_masks+=(-v "/dev/null:/upstream/${rel}:ro")
   done
 
-  if [ -L "${LOCK_FILE}" ]; then
-    echo "ERROR: Refusing symlink lock file '${LOCK_FILE}'." >&2
-    return 2
-  fi
-  (
-    umask 0077
-    exec 9>"${LOCK_FILE}"
-    if ! flock -n 9; then
-      echo "ERROR: Rule Zero concurrency lock active (QA_MAX_CONCURRENT_CONTAINERS=1): '${LOCK_FILE}'." >&2
-      exit 2
-    fi
-    docker run --rm --restart=no --init --network none \
-      --read-only \
-      --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m \
-      --cpus="${QA_CPU_LIMIT:-2.0}" \
-      --memory="${QA_MEM_LIMIT:-2g}" \
-      --pids-limit="${QA_PIDS_LIMIT:-256}" \
-      --security-opt=no-new-privileges:true \
-      --cap-drop=ALL \
-      -u "${DOCKER_UID}:${DOCKER_GID}" \
-      -e HOME=/tmp \
-      -e PYTHONDONTWRITEBYTECODE=1 \
-      -e NO_COLOR=1 \
-      -e TERM=dumb \
-      -e QA_MAX_CONCURRENT_CONTAINERS=1 \
-      -e LAB_UPSTREAM_DIR=/upstream \
-      -e LAB_SANDBOX_DIR=/sandbox \
-      -e LAB_ROOT_DIR=/lab \
-      -v "${UPSTREAM_ABS}:/upstream:ro" \
-      -v "${LAB_ROOT}:/lab:ro" \
-      -v "${SANDBOX_ABS}:/sandbox:rw" \
-      "${env_masks[@]+"${env_masks[@]}"}" \
-      -w /lab \
-      "${QA_PYTHON_IMAGE}" \
-      python3 /lab/harness/verify-lab.py "$@"
-  )
+  docker run --rm --restart=no --init --network none \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m \
+    --cpus="${QA_CPU_LIMIT:-2.0}" \
+    --memory="${QA_MEM_LIMIT:-2g}" \
+    --pids-limit="${QA_PIDS_LIMIT:-256}" \
+    --security-opt=no-new-privileges:true \
+    --cap-drop=ALL \
+    -u "${DOCKER_UID}:${DOCKER_GID}" \
+    -e HOME=/tmp \
+    -e PYTHONDONTWRITEBYTECODE=1 \
+    -e NO_COLOR=1 \
+    -e TERM=dumb \
+    -e QA_MAX_CONCURRENT_CONTAINERS=1 \
+    -e LAB_UPSTREAM_DIR=/upstream \
+    -e LAB_SANDBOX_DIR=/sandbox \
+    -e LAB_ROOT_DIR=/lab \
+    -v "${UPSTREAM_ABS}:/upstream:ro" \
+    -v "${LAB_ROOT}:/lab:ro" \
+    -v "${SANDBOX_ABS}:/sandbox:rw" \
+    "${env_masks[@]+"${env_masks[@]}"}" \
+    -w /lab \
+    "${QA_PYTHON_IMAGE}" \
+    python3 /lab/harness/verify-lab.py "$@"
 }
 
 # Parse global options before or after command
@@ -280,36 +292,67 @@ esac
 
 LOG_DIR=""
 if [ -n "${CUSTOM_LOG_DIR}" ]; then
-  if ! validate_log_dir_dest "${CUSTOM_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" LOG_DIR; then
-    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Refused unsafe --log-dir path"
-    exit 2
+  if [ "${JSON_MODE}" -eq 1 ]; then
+    if ! validate_log_dir_dest "${CUSTOM_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" LOG_DIR 2>/dev/null; then
+      emit_error_json 2 "${CMD}" "Refused unsafe --log-dir path"
+      exit 2
+    fi
+    if resolve_sandbox 2>/dev/null && ! assert_disjoint_paths "${LOG_DIR}" "${SANDBOX_ABS}" "log directory" "sandbox destination" 2>/dev/null; then
+      emit_error_json 2 "${CMD}" "Refused --log-dir overlapping sandbox"
+      exit 2
+    fi
+  else
+    validate_log_dir_dest "${CUSTOM_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" LOG_DIR || exit 2
+    if resolve_sandbox 2>/dev/null; then
+      assert_disjoint_paths "${LOG_DIR}" "${SANDBOX_ABS}" "log directory" "sandbox destination" || exit 2
+    fi
   fi
 fi
 
 clean_default_logs() {
-  if verify_lab_sentinel "${DEFAULT_LOG_DIR}" "${LOG_DIR_SENTINEL}"; then
-    rm -rf -- "${DEFAULT_LOG_DIR}"
+  local clean_log_dir=""
+  if ! validate_log_dir_dest "${DEFAULT_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" clean_log_dir; then
+    echo "ERROR: Refusing unsafe default log directory during clean: '${DEFAULT_LOG_DIR}'" >&2
+    return 2
   fi
-  if [ -f "${LOCK_FILE}" ] && [ ! -L "${LOCK_FILE}" ] && [ -O "${LOCK_FILE}" ]; then
-    rm -f -- "${LOCK_FILE}"
+  if verify_lab_sentinel "${clean_log_dir}" "${LOG_DIR_SENTINEL}"; then
+    rm -rf -- "${clean_log_dir}"
   fi
+  return 0
+}
+
+_do_sandbox() {
+  if [ "${#CMD_ARGS[@]}" -eq 0 ]; then
+    "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}"
+  else
+    "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}" --scenario "${CMD_ARGS[1]}"
+  fi
+}
+
+_do_scenario() {
+  "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}" --scenario "${CMD_ARGS[0]}" || return $?
+  run_verifier_locked --scenario "${CMD_ARGS[0]}"
+}
+
+_do_all() {
+  "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}" || return $?
+  run_verifier_locked --all
+}
+
+_do_clean() {
+  "${SCRIPT_DIR}/clean-sandbox.sh" --dest "${SANDBOX_ABS}" || return $?
+  clean_default_logs
 }
 
 dispatch() {
   case "${CMD}" in
-    help | -h | --help)
-      usage
-      ;;
     sandbox)
       resolve_sandbox || return $?
-      if [ "${#CMD_ARGS[@]}" -eq 0 ]; then
-        "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}"
-      elif [ "${#CMD_ARGS[@]}" -eq 2 ] && [ "${CMD_ARGS[0]}" = "--scenario" ]; then
-        "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}" --scenario "${CMD_ARGS[1]}"
-      else
+      if [ "${#CMD_ARGS[@]}" -ne 0 ] && ! { [ "${#CMD_ARGS[@]}" -eq 2 ] && [ "${CMD_ARGS[0]}" = "--scenario" ]; }; then
         echo "ERROR: sandbox accepts only optional '--scenario <name>'" >&2
         return 2
       fi
+      run_locked_command sandbox
       ;;
     scenario)
       [ "${#CMD_ARGS[@]}" -eq 1 ] || {
@@ -318,8 +361,7 @@ dispatch() {
       }
       assert_rule_zero || return $?
       resolve_sandbox || return $?
-      "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}" --scenario "${CMD_ARGS[0]}" || return $?
-      run_verifier --scenario "${CMD_ARGS[0]}"
+      run_locked_command scenario
       ;;
     all)
       [ "${#CMD_ARGS[@]}" -eq 0 ] || {
@@ -328,8 +370,7 @@ dispatch() {
       }
       assert_rule_zero || return $?
       resolve_sandbox || return $?
-      "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}" || return $?
-      run_verifier --all
+      run_locked_command all
       ;;
     clean)
       [ "${#CMD_ARGS[@]}" -eq 0 ] || {
@@ -337,8 +378,7 @@ dispatch() {
         return 2
       }
       resolve_sandbox || return $?
-      "${SCRIPT_DIR}/clean-sandbox.sh" --dest "${SANDBOX_ABS}"
-      clean_default_logs
+      run_locked_command clean
       ;;
   esac
 }
@@ -358,36 +398,40 @@ if [ "${QUIET_MODE}" -eq 0 ]; then
 fi
 
 if [ -n "${CUSTOM_LOG_DIR}" ]; then
-  if resolve_sandbox 2>/dev/null; then
-    if ! assert_disjoint_paths "${LOG_DIR}" "${SANDBOX_ABS}" "log directory" "sandbox destination"; then
-      [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Refused --log-dir overlapping sandbox"
+  if [ "${JSON_MODE}" -eq 1 ]; then
+    ensure_secure_dir "${LOG_DIR}" "log directory" 2>/dev/null || {
+      emit_error_json 2 "${CMD}" "Unable to secure --log-dir"
       exit 2
-    fi
+    }
+  else
+    ensure_secure_dir "${LOG_DIR}" "log directory" || exit 2
   fi
-  ensure_secure_dir "${LOG_DIR}" "log directory" || {
-    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Unable to secure --log-dir"
-    exit 2
-  }
 elif [ "${CMD}" = "clean" ]; then
   TEMP_LOG_DIR="$(mktemp -d "/tmp/${LAB_NAME}-clean.XXXXXX")"
   chmod 0700 "${TEMP_LOG_DIR}"
   LOG_DIR="${TEMP_LOG_DIR}"
 else
   # Store default host logs strictly outside SANDBOX_ABS so container cannot mutate host logs.
-  if ! validate_log_dir_dest "${DEFAULT_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" LOG_DIR; then
-    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Refused unsafe default log directory"
-    exit 2
-  fi
-  if resolve_sandbox 2>/dev/null; then
-    if ! assert_disjoint_paths "${LOG_DIR}" "${SANDBOX_ABS}" "default log directory" "sandbox destination"; then
-      [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Refused log directory overlapping sandbox"
+  if [ "${JSON_MODE}" -eq 1 ]; then
+    validate_log_dir_dest "${DEFAULT_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" LOG_DIR 2>/dev/null || {
+      emit_error_json 2 "${CMD}" "Refused unsafe default log directory"
+      exit 2
+    }
+    if resolve_sandbox 2>/dev/null && ! assert_disjoint_paths "${LOG_DIR}" "${SANDBOX_ABS}" "default log directory" "sandbox destination" 2>/dev/null; then
+      emit_error_json 2 "${CMD}" "Refused log directory overlapping sandbox"
       exit 2
     fi
+    ensure_secure_dir "${LOG_DIR}" "default log directory" "${LOG_DIR_SENTINEL}" 2>/dev/null || {
+      emit_error_json 2 "${CMD}" "Unable to secure log directory"
+      exit 2
+    }
+  else
+    validate_log_dir_dest "${DEFAULT_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" LOG_DIR || exit 2
+    if resolve_sandbox 2>/dev/null; then
+      assert_disjoint_paths "${LOG_DIR}" "${SANDBOX_ABS}" "default log directory" "sandbox destination" || exit 2
+    fi
+    ensure_secure_dir "${LOG_DIR}" "default log directory" "${LOG_DIR_SENTINEL}" || exit 2
   fi
-  ensure_secure_dir "${LOG_DIR}" "default log directory" "${LOG_DIR_SENTINEL}" || {
-    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Unable to secure log directory"
-    exit 2
-  }
 fi
 
 LOG_FILE="${LOG_DIR}/${CMD}-$(date -u +'%Y%m%dT%H%M%SZ')-$$.log"
@@ -433,6 +477,11 @@ if [ "${RUN_RC}" -eq 0 ]; then
 fi
 
 RAW_TAIL="$(tail -n "${TAIL_LINES}" "${LOG_FILE}" | strip_ansi | LC_ALL=C tail -c 4096)"
+if [ -n "${TEMP_LOG_DIR}" ]; then
+  rm -rf -- "${TEMP_LOG_DIR}"
+  TEMP_LOG_DIR=""
+  LOG_FILE=""
+fi
 if [ "${JSON_MODE}" -eq 1 ]; then
   ESC_CMD="$(json_escape "${CMD}")"
   ESC_LOG="$(json_escape "${LOG_FILE}")"
@@ -440,8 +489,13 @@ if [ "${JSON_MODE}" -eq 1 ]; then
   while true; do
     BOUNDED_TAIL="$(printf '%s' "${RAW_TAIL}" | LC_ALL=C tail -c "${TAIL_BUDGET}")"
     ESC_TAIL="$(json_escape "${BOUNDED_TAIL}")"
-    PAYLOAD="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":false,"status":"FAIL","command":"%s","exit_code":%d,"duration_seconds":%d,"summary":"%s failed (exit %d)","log_path":"%s","tail":"%s"}' \
-      "${LAB_NAME}" "${ESC_CMD}" "${RUN_RC}" "${SECONDS}" "${ESC_CMD}" "${RUN_RC}" "${ESC_LOG}" "${ESC_TAIL}")"
+    if [ -n "${LOG_FILE}" ]; then
+      PAYLOAD="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":false,"status":"FAIL","command":"%s","exit_code":%d,"duration_seconds":%d,"summary":"%s failed (exit %d)","log_path":"%s","tail":"%s"}' \
+        "${LAB_NAME}" "${ESC_CMD}" "${RUN_RC}" "${SECONDS}" "${ESC_CMD}" "${RUN_RC}" "${ESC_LOG}" "${ESC_TAIL}")"
+    else
+      PAYLOAD="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":false,"status":"FAIL","command":"%s","exit_code":%d,"duration_seconds":%d,"summary":"%s failed (exit %d)","tail":"%s"}' \
+        "${LAB_NAME}" "${ESC_CMD}" "${RUN_RC}" "${SECONDS}" "${ESC_CMD}" "${RUN_RC}" "${ESC_TAIL}")"
+    fi
     if [ "$(utf8_byte_len "${PAYLOAD}")" -le 8191 ] || [ "${TAIL_BUDGET}" -le 128 ]; then
       if [ "$(utf8_byte_len "${PAYLOAD}")" -gt 8191 ]; then
         PAYLOAD="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":false,"status":"FAIL","command":"%s","exit_code":%d,"duration_seconds":%d,"summary":"%s failed (exit %d)","tail":"%s"}' \
@@ -453,6 +507,10 @@ if [ "${JSON_MODE}" -eq 1 ]; then
     TAIL_BUDGET=$((TAIL_BUDGET / 2))
   done
 else
-  printf 'FAIL %-16s (exit=%d, duration=%ds, log=%s)\n%s\n' "${CMD}" "${RUN_RC}" "${SECONDS}" "${LOG_FILE}" "${RAW_TAIL}" >&2
+  if [ -n "${LOG_FILE}" ]; then
+    printf 'FAIL %-16s (exit=%d, duration=%ds, log=%s)\n%s\n' "${CMD}" "${RUN_RC}" "${SECONDS}" "${LOG_FILE}" "${RAW_TAIL}" >&2
+  else
+    printf 'FAIL %-16s (exit=%d, duration=%ds)\n%s\n' "${CMD}" "${RUN_RC}" "${SECONDS}" "${RAW_TAIL}" >&2
+  fi
 fi
 exit "${RUN_RC}"

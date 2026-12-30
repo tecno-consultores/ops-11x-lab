@@ -1,5 +1,6 @@
 # ops-11x-lab
-> QA-11X v3.24 Ground-Truth Laboratory for ops-11x (Zero-Footprint, Rule Zero, 7 Scenarios).
+> QA-11X v3.24 Ground-Truth Laboratory for ops-11x (Zero-Footprint, Rule Zero, 8 Scenarios).
 
 - Entry: `./harness/run-lab.sh --json all && ./harness/run-lab.sh clean`
+- Self-QA: `make qa-lint && make qa-test` (ShellCheck, shfmt, 8 BATS suites, Ruff, Mypy strict, Radon Grade A, Bandit)
 - Architecture: `architecture/ops-11x-lab.calm.json`

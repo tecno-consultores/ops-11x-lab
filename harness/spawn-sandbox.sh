@@ -62,7 +62,8 @@ spawn_one() {
   local src="${SCENARIOS_ROOT}/${name}"
   local dst="${NORM_DEST}/${name}"
   [ ! -L "${src}" ] && [ -d "${src}" ] || {
-    echo "ERROR: Scenario not found: '${name}'" >&2; exit 1
+    echo "ERROR: Scenario not found: '${name}'" >&2
+    exit 2
   }
   [ ! -L "${src}/expected-findings.json" ] && [ -f "${src}/expected-findings.json" ] || {
     echo "ERROR: Missing expected-findings.json in '${name}'" >&2; exit 1

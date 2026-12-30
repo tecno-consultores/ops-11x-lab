@@ -17,7 +17,18 @@ setup() {
 teardown() {
   unset -f docker id 2>/dev/null || true
   unset LAB_DEFAULT_LOG_DIR LAB_LOCK_FILE SPY_ARGS_FILE SPY_EXIT_RC SPY_NOISY SPY_CTRL
+  chmod -R u+rwx "${TEST_TMP}" 2>/dev/null || true
   rm -rf -- "${TEST_TMP}"
+}
+
+assert_valid_json() {
+  local payload="$1"
+  local jq_expr="$2"
+  command -v jq >/dev/null 2>&1 || {
+    echo "ERROR: jq is required in base-bash-qa for RFC 8259 JSON verification" >&2
+    return 1
+  }
+  printf '%s\n' "${payload}" | jq -e "${jq_expr}" >/dev/null
 }
 
 install_docker_spy() {
@@ -44,7 +55,7 @@ install_docker_spy() {
   export -f docker
 }
 
-@test "path-guard rejects relative paths, traversal, bare /tmp, LAB_ROOT, symlinks, non-dirs, and non-dir ancestors" {
+@test "path-guard rejects traversal, colons, bare /tmp, LAB_ROOT, symlinks, non-dirs, non-dir ancestors, and unsafe lock paths" {
   ln -s "${TEST_TMP}" "${TEST_TMP}/link-seg"
   touch "${TEST_TMP}/plain-file"
   run bash -c '
@@ -53,20 +64,24 @@ install_docker_spy() {
     OUT=""
     ! resolve_and_validate_sandbox_dest "relative/path" "'"${LAB_ROOT}"'" OUT
     ! resolve_and_validate_sandbox_dest "/tmp/../etc/passwd" "'"${LAB_ROOT}"'" OUT
+    ! resolve_and_validate_sandbox_dest "/tmp/bad:colon" "'"${LAB_ROOT}"'" OUT
     ! resolve_and_validate_sandbox_dest "/tmp" "'"${LAB_ROOT}"'" OUT
     ! resolve_and_validate_sandbox_dest "'"${LAB_ROOT}"'" "'"${LAB_ROOT}"'" OUT
     ! resolve_and_validate_sandbox_dest "/etc/evil" "'"${LAB_ROOT}"'" OUT
     ! resolve_and_validate_sandbox_dest "'"${TEST_TMP}/link-seg/sub"'" "'"${LAB_ROOT}"'" OUT
     ! resolve_and_validate_sandbox_dest "'"${TEST_TMP}/plain-file"'" "'"${LAB_ROOT}"'" OUT
     ! resolve_and_validate_sandbox_dest "'"${TEST_TMP}/plain-file/sub"'" "'"${LAB_ROOT}"'" OUT
-    # HIGH-1 regression: non-directory ancestor in validate_log_dir_dest MUST fail closed even with set -e disabled
     ! validate_log_dir_dest "/etc/hosts/var/run/sub" "'"${LAB_ROOT}"'" "'"${FAKE_UPSTREAM}"'" OUT
     ! validate_log_dir_dest "'"${TEST_TMP}/plain-file/tmp/escape"'" "'"${LAB_ROOT}"'" "'"${FAKE_UPSTREAM}"'" OUT
+    ! validate_lock_file_dest "'"${LAB_ROOT}/evil.lock"'" "'"${LAB_ROOT}"'" "'"${FAKE_UPSTREAM}"'" OUT
+    ! validate_lock_file_dest "'"${FAKE_UPSTREAM}/evil.lock"'" "'"${LAB_ROOT}"'" "'"${FAKE_UPSTREAM}"'" OUT
+    ! validate_lock_file_dest "'"${TEST_TMP}/link-seg/evil.lock"'" "'"${LAB_ROOT}"'" "'"${FAKE_UPSTREAM}"'" OUT
+    ! validate_lock_file_dest "'"${TEST_TMP}/not-a-lock.txt"'" "'"${LAB_ROOT}"'" "'"${FAKE_UPSTREAM}"'" OUT
   '
   [ "$status" -eq 0 ]
 }
 
-@test "spawn-sandbox creates 0700 dir with sentinel, refuses hijacking non-empty foreign dir, and clean-sandbox verifies sentinel" {
+@test "spawn-sandbox creates 0700 dir with sentinel, refuses hijacking non-empty or 0000 foreign dirs, and clean verifies sentinel" {
   local sb="${TEST_TMP}/sb-valid"
   run "${LAB_ROOT}/harness/spawn-sandbox.sh" --dest "${sb}" --scenario 01-virgin-stateless-topology
   [ "$status" -eq 0 ]
@@ -76,7 +91,11 @@ install_docker_spy() {
   mode="$(stat -c '%a' "${sb}")"
   [ "${mode}" = "700" ]
 
-  # HIGH-3 regression: spawn-sandbox MUST refuse to plant sentinel in pre-existing non-empty foreign dir
+  # Unknown scenario exits 2 (CLI error consistency)
+  run "${LAB_ROOT}/harness/spawn-sandbox.sh" --dest "${sb}" --scenario 99-nonexistent
+  [ "$status" -eq 2 ]
+
+  # Refuse to plant sentinel in pre-existing non-empty foreign dir
   local foreign="${TEST_TMP}/foreign-dir"
   mkdir -p "${foreign}"
   touch "${foreign}/keep-me.txt"
@@ -85,7 +104,18 @@ install_docker_spy() {
   [ ! -e "${foreign}/.ops-11x-lab-sandbox" ]
   [ -f "${foreign}/keep-me.txt" ]
 
-  # clean-sandbox MUST refuse foreign dir without sentinel or with forged sentinel content
+  # MEDIUM-4 regression: unreadable 0000 pre-existing foreign dir MUST fail closed (never chmod 0700 + plant sentinel)
+  local locked_dir="${TEST_TMP}/locked-0000-dir"
+  mkdir -p "${locked_dir}"
+  touch "${locked_dir}/secret.txt"
+  chmod 0000 "${locked_dir}"
+  run "${LAB_ROOT}/harness/spawn-sandbox.sh" --dest "${locked_dir}" --scenario 01-virgin-stateless-topology
+  chmod 0700 "${locked_dir}"
+  [ "$status" -eq 2 ]
+  [ ! -e "${locked_dir}/.ops-11x-lab-sandbox" ]
+  [ -f "${locked_dir}/secret.txt" ]
+
+  # clean-sandbox refuses foreign dir without sentinel or with forged sentinel content
   run "${LAB_ROOT}/harness/clean-sandbox.sh" --dest "${foreign}"
   [ "$status" -eq 2 ]
   printf 'lab=forged-other\n' > "${foreign}/.ops-11x-lab-sandbox"
@@ -93,28 +123,30 @@ install_docker_spy() {
   [ "$status" -eq 2 ]
   [ -f "${foreign}/keep-me.txt" ]
 
-  # Valid sandbox with authentic sentinel MUST be removed cleanly
+  # MEDIUM-5 regression: failing run-lab.sh --json clean MUST NOT emit dangling log_path inside deleted TEMP_LOG_DIR
+  run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${foreign}" \
+    "${LAB_ROOT}/harness/run-lab.sh" --json clean
+  [ "$status" -eq 2 ]
+  assert_valid_json "${output}" '.ok == false and .exit_code == 2 and (has("log_path") | not)'
+
+  # Valid sandbox with authentic sentinel is removed cleanly
   run "${LAB_ROOT}/harness/clean-sandbox.sh" --dest "${sb}"
   [ "$status" -eq 0 ]
   [ ! -e "${sb}" ]
 }
 
-@test "run-lab.sh --json rejects unknown/traversal CMD before creating any log file (HIGH-2)" {
+@test "run-lab.sh --json rejects unknown/traversal CMD before creating any log file" {
   local sb="${TEST_TMP}/sb-cmd"
   for bad_cmd in "../../../home/sinfallas/pwn" "foo/bar" "unknown-cmd"; do
     run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${sb}" \
       "${LAB_ROOT}/harness/run-lab.sh" --json "${bad_cmd}"
     [ "$status" -eq 2 ]
-    [[ "$output" == *'"ok":false'* ]]
-    [[ "$output" == *'"exit_code":2'* ]]
-    if command -v jq >/dev/null 2>&1; then
-      printf '%s\n' "${output}" | jq -e '.ok == false and .exit_code == 2' >/dev/null
-    fi
+    assert_valid_json "${output}" '.ok == false and .exit_code == 2'
   done
   [ ! -d "${DEFAULT_LOGS}" ]
 }
 
-@test "run-lab.sh --json rejects unsafe --log-dir inside repos, non-dir ancestor, symlink, or overlapping SANDBOX_DIR" {
+@test "run-lab.sh --json rejects unsafe --log-dir, overlapping SANDBOX_DIR, and unsafe LAB_DEFAULT_LOG_DIR on clean" {
   local link_dir="${TEST_TMP}/log-link"
   local sb="${TEST_TMP}/sb-overlap"
   ln -s "${TEST_TMP}" "${link_dir}"
@@ -123,18 +155,22 @@ install_docker_spy() {
     run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${sb}" \
       "${LAB_ROOT}/harness/run-lab.sh" --json --log-dir "${bad}" help
     [ "$status" -eq 2 ]
-    [[ "$output" == *'"ok":false'* ]]
-    [[ "$output" == *'"exit_code":2'* ]]
+    assert_valid_json "${output}" '.ok == false and .exit_code == 2'
   done
   [ ! -e "${FAKE_UPSTREAM}/evil-logs" ]
 
-  # M-03: --log-dir overlapping SANDBOX_DIR must fail closed (exit 2)
   for overlap in "${sb}" "${sb}/nested-logs"; do
     run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${sb}" \
       "${LAB_ROOT}/harness/run-lab.sh" --json --log-dir "${overlap}" sandbox --scenario 01-virgin-stateless-topology
     [ "$status" -eq 2 ]
-    [[ "$output" == *'"ok":false'* ]]
+    assert_valid_json "${output}" '.ok == false and .exit_code == 2'
   done
+
+  # MEDIUM-7 regression: unsafe LAB_DEFAULT_LOG_DIR MUST fail closed during clean
+  run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${sb}" LAB_DEFAULT_LOG_DIR="${FAKE_UPSTREAM}/evil-logs" \
+    "${LAB_ROOT}/harness/run-lab.sh" --json clean
+  [ "$status" -eq 2 ]
+  assert_valid_json "${output}" '.ok == false and .exit_code == 2'
 }
 
 @test "run-lab.sh --json validates --tail strictly and rejects sandbox --dest override" {
@@ -142,8 +178,7 @@ install_docker_spy() {
     run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${TEST_TMP}/sb" \
       "${LAB_ROOT}/harness/run-lab.sh" --json --tail "${bad}" help
     [ "$status" -eq 2 ]
-    [[ "$output" == *'"ok":false'* ]]
-    [[ "$output" == *'"exit_code":2'* ]]
+    assert_valid_json "${output}" '.ok == false and .exit_code == 2'
   done
 
   run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${TEST_TMP}/sb-nodest" \
@@ -152,9 +187,8 @@ install_docker_spy() {
   [ ! -e "${TEST_TMP}/override" ]
 }
 
-@test "run-lab.sh enforces full-depth SEC-01 on nested and symlink .env* and masks 0600 secrets" {
+@test "run-lab.sh enforces full-depth SEC-01 on nested, special-bit, and symlink .env* and masks 0600 secrets" {
   install_docker_spy 0 0 0
-  # Deep depth-5 .env (M-04) with 0644 -> MUST fail closed (exit 2)
   mkdir -p "${FAKE_UPSTREAM}/a/b/c/d/e"
   printf 'DEEP=1\n' > "${FAKE_UPSTREAM}/a/b/c/d/e/.env"
   chmod 0644 "${FAKE_UPSTREAM}/a/b/c/d/e/.env"
@@ -162,7 +196,13 @@ install_docker_spy() {
     "${LAB_ROOT}/harness/run-lab.sh" --json all
   [ "$status" -eq 2 ]
 
-  # Symlink .env -> MUST fail closed (exit 2)
+  # Sticky/setgid bit (1600) rejected by 07177 bitmask
+  chmod 1600 "${FAKE_UPSTREAM}/a/b/c/d/e/.env"
+  run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${TEST_TMP}/sb-sec01" \
+    "${LAB_ROOT}/harness/run-lab.sh" --json all
+  [ "$status" -eq 2 ]
+
+  # Symlink .env -> fail closed
   chmod 0600 "${FAKE_UPSTREAM}/a/b/c/d/e/.env"
   ln -s "${FAKE_UPSTREAM}/a/b/c/d/e/.env" "${FAKE_UPSTREAM}/mcp-server/.env.link"
   run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${TEST_TMP}/sb-sec01" \
@@ -180,7 +220,7 @@ install_docker_spy() {
   run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${TEST_TMP}/sb-sec01" \
     "${LAB_ROOT}/harness/run-lab.sh" --json --log-dir "${TEST_TMP}/ext-logs" all
   [ "$status" -eq 0 ]
-  [[ "$output" == *'"ok":true'* ]]
+  assert_valid_json "${output}" '.ok == true and .status == "PASS"'
   [ "$(LC_ALL=C printf '%s' "${output}" | wc -c)" -le 2048 ]
   grep -Fqx '/dev/null:/upstream/a/b/c/d/e/.env:ro' "${TEST_TMP}/docker-args.txt"
   grep -Fqx '/dev/null:/upstream/.env.prod:ro' "${TEST_TMP}/docker-args.txt"
@@ -195,21 +235,16 @@ install_docker_spy() {
     "${LAB_ROOT}/harness/run-lab.sh" --json --tail 200 all
   [ "$status" -eq 1 ]
   [ "$(LC_ALL=C printf '%s' "${output}" | wc -c)" -le 8192 ]
-  [[ "$output" == *'"ok":false'* ]]
   [[ "$output" != *"\"log_path\":\"${sb}/"* ]]
   [ ! -e "${sb}/.logs" ]
-  if command -v jq >/dev/null 2>&1; then
-    printf '%s\n' "${output}" | jq -e '.ok == false and .status == "FAIL" and .exit_code == 1' >/dev/null
-  fi
+  assert_valid_json "${output}" '.ok == false and .status == "FAIL" and .exit_code == 1'
 
-  # M-05: OSC ANSI and ASCII control chars (\x08, \x0c) produce valid RFC 8259 JSON
+  # OSC ANSI and ASCII control chars (\x08, \x0c) produce valid RFC 8259 JSON without raw control bytes
   install_docker_spy 1 0 1
   run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${sb}" \
     "${LAB_ROOT}/harness/run-lab.sh" --json all
   [ "$status" -eq 1 ]
-  if command -v jq >/dev/null 2>&1; then
-    printf '%s\n' "${output}" | jq -e '.ok == false and (.tail | contains("BAD_CTRL_LINE"))' >/dev/null
-  fi
+  assert_valid_json "${output}" '.ok == false and (.tail | contains("BAD_CTRL_LINE")) and (.tail | contains("evil-osc-title") | not)'
 
   # clean removes both sandbox and sentinel-tagged default logs cleanly
   run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${sb}" \
@@ -219,7 +254,7 @@ install_docker_spy() {
   [ ! -e "${DEFAULT_LOGS}" ]
 }
 
-@test "run-lab.sh enforces Rule Zero concurrency=1, flock mutex, UID!=0, and @sha256 digest pinning fail-closed" {
+@test "run-lab.sh enforces Rule Zero concurrency=1, flock serialization BEFORE sandbox/clean, safe LAB_LOCK_FILE, UID!=0, and @sha256 pin" {
   run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${TEST_TMP}/sb-rz" \
     QA_MAX_CONCURRENT_CONTAINERS=2 "${LAB_ROOT}/harness/run-lab.sh" --json all
   [ "$status" -eq 2 ]
@@ -228,17 +263,46 @@ install_docker_spy() {
     QA_PYTHON_IMAGE="sinfallas/base-python-uv:latest" "${LAB_ROOT}/harness/run-lab.sh" --json all
   [ "$status" -eq 2 ]
 
-  # LAB1-12: flock contention MUST fail closed with exit 2
-  install_docker_spy 0 0 0
-  exec 8>"${LOCK_PATH}"
-  flock -x 8
   run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${TEST_TMP}/sb-rz" \
+    QA_PYTHON_IMAGE="@sha256:b7b2fe03853e3e26229d3f61bb0a92ccfae3251b450eb402cd5f9c57e0e530f7" \
     "${LAB_ROOT}/harness/run-lab.sh" --json all
+  [ "$status" -eq 2 ]
+
+  # HIGH-1 regression: unsafe LAB_LOCK_FILE MUST fail closed without truncating/deleting target
+  local precious="${FAKE_UPSTREAM}/precious.lock"
+  printf 'KEEP_DATA\n' > "${precious}"
+  run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${TEST_TMP}/sb-rz" LAB_LOCK_FILE="${precious}" \
+    "${LAB_ROOT}/harness/run-lab.sh" --json clean
+  [ "$status" -eq 2 ]
+  [ "$(cat "${precious}")" = "KEEP_DATA" ]
+
+  # HIGH-1 regression: flock contention preserves active sandbox, never invokes docker, and blocks clean
+  install_docker_spy 0 0 0
+  local active_sb="${TEST_TMP}/sb-active"
+  "${LAB_ROOT}/harness/spawn-sandbox.sh" --dest "${active_sb}" --scenario 01-virgin-stateless-topology
+  mkdir -p "${active_sb}/01-virgin-stateless-topology/work"
+  printf 'ACTIVE_WORK\n' > "${active_sb}/01-virgin-stateless-topology/work/in-flight.txt"
+  rm -f "${TEST_TMP}/docker-args.txt"
+
+  exec 8>>"${LOCK_PATH}"
+  flock -x 8
+  run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${active_sb}" \
+    "${LAB_ROOT}/harness/run-lab.sh" --json all
+  [ "$status" -eq 2 ]
+  assert_valid_json "${output}" '.ok == false and .exit_code == 2'
+  # Active sandbox MUST be untouched and docker MUST NOT have been invoked
+  [ "$(cat "${active_sb}/01-virgin-stateless-topology/work/in-flight.txt")" = "ACTIVE_WORK" ]
+  [ ! -e "${TEST_TMP}/docker-args.txt" ]
+
+  # Contended clean MUST fail closed without deleting active sandbox or lock file
+  run env LAB_UPSTREAM_DIR="${FAKE_UPSTREAM}" SANDBOX_DIR="${active_sb}" \
+    "${LAB_ROOT}/harness/run-lab.sh" --json clean
   exec 8>&-
   [ "$status" -eq 2 ]
-  [[ "$output" == *'"exit_code":2'* ]]
+  [ -f "${active_sb}/01-virgin-stateless-topology/work/in-flight.txt" ]
+  [ -f "${LOCK_PATH}" ]
 
-  # LAB1-11: UID=0 refused fail-closed under Rule Zero (tested via exported id spy)
+  # UID=0 refused fail-closed under Rule Zero
   id() {
     echo "0"
   }
@@ -247,5 +311,5 @@ install_docker_spy() {
     "${LAB_ROOT}/harness/run-lab.sh" --json all
   unset -f id
   [ "$status" -eq 2 ]
-  [[ "$output" == *'"exit_code":2'* ]]
+  assert_valid_json "${output}" '.ok == false and .exit_code == 2'
 }
