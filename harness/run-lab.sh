@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Zero-dependency Rule Zero Ground-Truth Lab runner (Dual-UX, UID-isolated sandbox, external 0700 host logs).
+# Zero-dependency Rule Zero Ground-Truth Lab runner (Dual-UX, UID-isolated sandbox, flock mutex, external 0700 host logs).
 set -euo pipefail
 
 SECONDS=0
@@ -13,7 +13,8 @@ DOCKER_UID="$(id -u)"
 DOCKER_GID="$(id -g)"
 UPSTREAM_DIR="${LAB_UPSTREAM_DIR:-${LAB_ROOT}/${TARGET_REL}}"
 SANDBOX_DIR="${SANDBOX_DIR:-/tmp/${LAB_NAME}-sandbox-${DOCKER_UID}}"
-DEFAULT_LOG_DIR="/tmp/${LAB_NAME}-logs-${DOCKER_UID}"
+DEFAULT_LOG_DIR="${LAB_DEFAULT_LOG_DIR:-/tmp/${LAB_NAME}-logs-${DOCKER_UID}}"
+LOCK_FILE="${LAB_LOCK_FILE:-/tmp/${LAB_NAME}-run-${DOCKER_UID}.lock}"
 QA_PYTHON_IMAGE="${QA_PYTHON_IMAGE:-sinfallas/base-python-uv:3.15@sha256:b7b2fe03853e3e26229d3f61bb0a92ccfae3251b450eb402cd5f9c57e0e530f7}"
 QA_MAX_CONCURRENT_CONTAINERS="${QA_MAX_CONCURRENT_CONTAINERS:-1}"
 
@@ -21,12 +22,23 @@ QUIET_MODE=0
 JSON_MODE=0
 TAIL_LINES=40
 CUSTOM_LOG_DIR=""
+TEMP_LOG_DIR=""
 
 # shellcheck source=harness/_sandbox-path-guard.sh
 source "${SCRIPT_DIR}/_sandbox-path-guard.sh"
 
 UPSTREAM_ABS="$(cd -P "${UPSTREAM_DIR}" 2>/dev/null && pwd || printf '%s' "${UPSTREAM_DIR}")"
 SANDBOX_ABS=""
+declare -a VERIFIED_ENV_RELS=()
+RULE_ZERO_VERIFIED=0
+
+# shellcheck disable=SC2329
+cleanup_temp_log_dir() {
+  if [ -n "${TEMP_LOG_DIR}" ] && [ -d "${TEMP_LOG_DIR}" ] && [ ! -L "${TEMP_LOG_DIR}" ] && [ -O "${TEMP_LOG_DIR}" ]; then
+    rm -rf -- "${TEMP_LOG_DIR}"
+  fi
+}
+trap cleanup_temp_log_dir EXIT
 
 usage() {
   cat <<EOF
@@ -36,7 +48,7 @@ Global options (QA-AI-TOKEN-ECON-01):
   -q, --quiet            Pass-Quiet / Fail-Verbose mode
   --json                 Minified JSON on stdout (<=2KB PASS, <=8KB FAIL, 0 ANSI)
   --tail <N>             Trailing lines shown on failure (1..500, default: 40)
-  --log-dir <dir>        Custom host log directory strictly outside lab & upstream repos (mode 0700)
+  --log-dir <dir>        Custom host log directory strictly outside lab, upstream & sandbox (mode 0700)
 
 Commands:
   sandbox [--scenario <name>]   Copy immutable scenarios into disposable 0700 sandbox
@@ -49,25 +61,34 @@ Exit codes: 0=PASS | 1=FAIL | 2=CLI/Rule-Zero error
 EOF
 }
 
+strip_ansi() {
+  LC_ALL=C sed -E \
+    -e $'s/\x1b\\][^\x07\x1b]*(\x07|\x1b\\\\)//g' \
+    -e $'s/\x1b\\[[0-9;?]*[ -/]*[@-~]//g' \
+    -e $'s/\x1b[@-Z\\\\-_]//g' |
+    LC_ALL=C tr -d '\000-\010\013\014\016-\037\177'
+}
+
 json_escape() {
-  local s="$1"
+  local s
+  s="$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\010\013\014\016-\037\177')"
   s="${s//\\/\\\\}"
   s="${s//\"/\\\"}"
   s="${s//$'\n'/\\n}"
-  s="${s//$'\r'/}"
+  s="${s//$'\r'/\\r}"
   s="${s//$'\t'/\\t}"
   printf '%s' "${s}"
 }
 
-strip_ansi() {
-  sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g'
+utf8_byte_len() {
+  LC_ALL=C printf '%s' "$1" | wc -c | tr -d ' '
 }
 
 emit_error_json() {
   local rc="$1" cmd="$2" msg="$3"
   local esc_cmd esc_msg
   esc_cmd="$(json_escape "${cmd}")"
-  esc_msg="$(json_escape "$(printf '%s' "${msg}" | strip_ansi | tr '\n' ' ' | head -c 400)")"
+  esc_msg="$(json_escape "$(printf '%s' "${msg}" | strip_ansi | tr '\n' ' ' | LC_ALL=C head -c 400)")"
   printf '{"schema_version":"1.0.0","tool":"%s","ok":false,"status":"FAIL","command":"%s","exit_code":%d,"duration_seconds":%d,"summary":"%s"}\n' \
     "${LAB_NAME}" "${esc_cmd}" "${rc}" "${SECONDS}" "${esc_msg}"
 }
@@ -79,7 +100,7 @@ is_env_template_name() {
   esac
 }
 
-# Collect all regular or symlink .env* files under UPSTREAM_ABS (up to depth 4), skipping template examples.
+# Collect all regular or symlink .env* files under UPSTREAM_ABS (full depth), skipping template examples.
 scan_upstream_env_files() {
   local -n out_arr="$1"
   out_arr=()
@@ -95,15 +116,26 @@ scan_upstream_env_files() {
     fi
     [ -f "${entry}" ] || continue
     rel="${entry#"${UPSTREAM_ABS}/"}"
+    if [[ "${rel}" == *":"* ]] || [[ "${rel}" == *$'\n'* ]]; then
+      echo "ERROR [SEC-01]: Unsafe character in upstream secret path: '${rel}'" >&2
+      return 2
+    fi
     out_arr+=("${rel}")
   done < <(
-    find "${UPSTREAM_ABS}" -maxdepth 4 \
+    find "${UPSTREAM_ABS}" \
       \( -name .git -o -name node_modules -o -name .venv -o -name __pycache__ \) -prune \
       -o \( -type f -o -type l \) -name '.env*' -print0 2>/dev/null
   )
 }
 
 assert_rule_zero() {
+  if [ "${RULE_ZERO_VERIFIED}" -eq 1 ]; then
+    return 0
+  fi
+  if [ "${DOCKER_UID}" -eq 0 ]; then
+    echo "ERROR: Rule Zero forbids executing as root (UID 0)." >&2
+    return 2
+  fi
   if [ "${QA_MAX_CONCURRENT_CONTAINERS}" != "1" ]; then
     echo "ERROR: Rule Zero requires QA_MAX_CONCURRENT_CONTAINERS=1 (got '${QA_MAX_CONCURRENT_CONTAINERS}')." >&2
     return 2
@@ -116,20 +148,18 @@ assert_rule_zero() {
     echo "ERROR: Upstream sibling repo not found: ${UPSTREAM_ABS}" >&2
     return 1
   fi
-  local -a env_rels=()
-  scan_upstream_env_files env_rels || return $?
+  VERIFIED_ENV_RELS=()
+  scan_upstream_env_files VERIFIED_ENV_RELS || return $?
   local rel envf mode
-  for rel in "${env_rels[@]+"${env_rels[@]}"}"; do
+  for rel in "${VERIFIED_ENV_RELS[@]+"${VERIFIED_ENV_RELS[@]}"}"; do
     envf="${UPSTREAM_ABS}/${rel}"
     mode="$(stat -c '%a' "${envf}" 2>/dev/null || echo '777')"
-    case "${mode}" in
-      600 | 400) ;;
-      *)
-        echo "ERROR [SEC-01]: Upstream secret file '${envf}' has insecure mode ${mode} (expected <=0600)." >&2
-        return 2
-        ;;
-    esac
+    if ! [[ "${mode}" =~ ^[0-7]{1,4}$ ]] || (((8#${mode} & 0177) != 0)); then
+      echo "ERROR [SEC-01]: Upstream secret file '${envf}' has insecure mode ${mode} (expected <=0600)." >&2
+      return 2
+    fi
   done
+  RULE_ZERO_VERIFIED=1
 }
 
 resolve_sandbox() {
@@ -143,38 +173,48 @@ run_verifier() {
   resolve_sandbox || return $?
   ensure_secure_dir "${SANDBOX_ABS}" "sandbox destination" "${SANDBOX_SENTINEL}" || return 2
 
-  local -a env_rels=()
-  scan_upstream_env_files env_rels || return $?
   local -a env_masks=()
   local rel
-  for rel in "${env_rels[@]+"${env_rels[@]}"}"; do
+  for rel in "${VERIFIED_ENV_RELS[@]+"${VERIFIED_ENV_RELS[@]}"}"; do
     env_masks+=(-v "/dev/null:/upstream/${rel}:ro")
   done
 
-  docker run --rm --restart=no --init --network none \
-    --read-only \
-    --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m \
-    --cpus="${QA_CPU_LIMIT:-2.0}" \
-    --memory="${QA_MEM_LIMIT:-2g}" \
-    --pids-limit="${QA_PIDS_LIMIT:-256}" \
-    --security-opt=no-new-privileges:true \
-    --cap-drop=ALL \
-    -u "${DOCKER_UID}:${DOCKER_GID}" \
-    -e HOME=/tmp \
-    -e PYTHONDONTWRITEBYTECODE=1 \
-    -e NO_COLOR=1 \
-    -e TERM=dumb \
-    -e QA_MAX_CONCURRENT_CONTAINERS=1 \
-    -e LAB_UPSTREAM_DIR=/upstream \
-    -e LAB_SANDBOX_DIR=/sandbox \
-    -e LAB_ROOT_DIR=/lab \
-    -v "${UPSTREAM_ABS}:/upstream:ro" \
-    -v "${LAB_ROOT}:/lab:ro" \
-    -v "${SANDBOX_ABS}:/sandbox:rw" \
-    "${env_masks[@]+"${env_masks[@]}"}" \
-    -w /lab \
-    "${QA_PYTHON_IMAGE}" \
-    python3 /lab/harness/verify-lab.py "$@"
+  if [ -L "${LOCK_FILE}" ]; then
+    echo "ERROR: Refusing symlink lock file '${LOCK_FILE}'." >&2
+    return 2
+  fi
+  (
+    umask 0077
+    exec 9>"${LOCK_FILE}"
+    if ! flock -n 9; then
+      echo "ERROR: Rule Zero concurrency lock active (QA_MAX_CONCURRENT_CONTAINERS=1): '${LOCK_FILE}'." >&2
+      exit 2
+    fi
+    docker run --rm --restart=no --init --network none \
+      --read-only \
+      --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m \
+      --cpus="${QA_CPU_LIMIT:-2.0}" \
+      --memory="${QA_MEM_LIMIT:-2g}" \
+      --pids-limit="${QA_PIDS_LIMIT:-256}" \
+      --security-opt=no-new-privileges:true \
+      --cap-drop=ALL \
+      -u "${DOCKER_UID}:${DOCKER_GID}" \
+      -e HOME=/tmp \
+      -e PYTHONDONTWRITEBYTECODE=1 \
+      -e NO_COLOR=1 \
+      -e TERM=dumb \
+      -e QA_MAX_CONCURRENT_CONTAINERS=1 \
+      -e LAB_UPSTREAM_DIR=/upstream \
+      -e LAB_SANDBOX_DIR=/sandbox \
+      -e LAB_ROOT_DIR=/lab \
+      -v "${UPSTREAM_ABS}:/upstream:ro" \
+      -v "${LAB_ROOT}:/lab:ro" \
+      -v "${SANDBOX_ABS}:/sandbox:rw" \
+      "${env_masks[@]+"${env_masks[@]}"}" \
+      -w /lab \
+      "${QA_PYTHON_IMAGE}" \
+      python3 /lab/harness/verify-lab.py "$@"
+  )
 }
 
 # Parse global options before or after command
@@ -182,26 +222,33 @@ POSITIONAL=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -q | --quiet)
-      QUIET_MODE=1; shift
+      QUIET_MODE=1
+      shift
       ;;
     --json)
       JSON_MODE=1
-      QUIET_MODE=1; shift
+      QUIET_MODE=1
+      shift
       ;;
     --tail)
       [ "$#" -ge 2 ] || {
-        [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "cli" "--tail requires value" || echo "ERROR: --tail requires a numeric value" >&2; exit 2
+        [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "cli" "--tail requires value" || echo "ERROR: --tail requires a numeric value" >&2
+        exit 2
       }
-      TAIL_LINES="$2"; shift 2
+      TAIL_LINES="$2"
+      shift 2
       ;;
     --log-dir)
       [ "$#" -ge 2 ] || {
-        [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "cli" "--log-dir requires value" || echo "ERROR: --log-dir requires a directory path" >&2; exit 2
+        [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "cli" "--log-dir requires value" || echo "ERROR: --log-dir requires a directory path" >&2
+        exit 2
       }
-      CUSTOM_LOG_DIR="$2"; shift 2
+      CUSTOM_LOG_DIR="$2"
+      shift 2
       ;;
     *)
-      POSITIONAL+=("$1"); shift
+      POSITIONAL+=("$1")
+      shift
       ;;
   esac
 done
@@ -218,6 +265,19 @@ fi
 CMD="${POSITIONAL[0]:-help}"
 CMD_ARGS=("${POSITIONAL[@]:1}")
 
+# Validate CMD against strict allowlist BEFORE any log path construction (prevents LOG_FILE traversal)
+case "${CMD}" in
+  sandbox | scenario | all | clean | help | -h | --help) ;;
+  *)
+    if [ "${JSON_MODE}" -eq 1 ]; then
+      emit_error_json 2 "cli" "Unknown command"
+    else
+      echo "ERROR: Unknown command '${CMD}'." >&2
+    fi
+    exit 2
+    ;;
+esac
+
 LOG_DIR=""
 if [ -n "${CUSTOM_LOG_DIR}" ]; then
   if ! validate_log_dir_dest "${CUSTOM_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" LOG_DIR; then
@@ -227,8 +287,11 @@ if [ -n "${CUSTOM_LOG_DIR}" ]; then
 fi
 
 clean_default_logs() {
-  if [ -d "${DEFAULT_LOG_DIR}" ] && [ ! -L "${DEFAULT_LOG_DIR}" ] && [ -O "${DEFAULT_LOG_DIR}" ] && [ -f "${DEFAULT_LOG_DIR}/${LOG_DIR_SENTINEL}" ] && [ ! -L "${DEFAULT_LOG_DIR}/${LOG_DIR_SENTINEL}" ]; then
+  if verify_lab_sentinel "${DEFAULT_LOG_DIR}" "${LOG_DIR_SENTINEL}"; then
     rm -rf -- "${DEFAULT_LOG_DIR}"
+  fi
+  if [ -f "${LOCK_FILE}" ] && [ ! -L "${LOCK_FILE}" ] && [ -O "${LOCK_FILE}" ]; then
+    rm -f -- "${LOCK_FILE}"
   fi
 }
 
@@ -239,11 +302,19 @@ dispatch() {
       ;;
     sandbox)
       resolve_sandbox || return $?
-      "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}" "${CMD_ARGS[@]+"${CMD_ARGS[@]}"}"
+      if [ "${#CMD_ARGS[@]}" -eq 0 ]; then
+        "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}"
+      elif [ "${#CMD_ARGS[@]}" -eq 2 ] && [ "${CMD_ARGS[0]}" = "--scenario" ]; then
+        "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}" --scenario "${CMD_ARGS[1]}"
+      else
+        echo "ERROR: sandbox accepts only optional '--scenario <name>'" >&2
+        return 2
+      fi
       ;;
     scenario)
       [ "${#CMD_ARGS[@]}" -eq 1 ] || {
-        echo "ERROR: scenario requires exactly 1 scenario name" >&2; return 2
+        echo "ERROR: scenario requires exactly 1 scenario name" >&2
+        return 2
       }
       assert_rule_zero || return $?
       resolve_sandbox || return $?
@@ -252,7 +323,8 @@ dispatch() {
       ;;
     all)
       [ "${#CMD_ARGS[@]}" -eq 0 ] || {
-        echo "ERROR: all accepts no extra arguments" >&2; return 2
+        echo "ERROR: all accepts no extra arguments" >&2
+        return 2
       }
       assert_rule_zero || return $?
       resolve_sandbox || return $?
@@ -261,15 +333,12 @@ dispatch() {
       ;;
     clean)
       [ "${#CMD_ARGS[@]}" -eq 0 ] || {
-        echo "ERROR: clean accepts no extra arguments" >&2; return 2
+        echo "ERROR: clean accepts no extra arguments" >&2
+        return 2
       }
       resolve_sandbox || return $?
       "${SCRIPT_DIR}/clean-sandbox.sh" --dest "${SANDBOX_ABS}"
       clean_default_logs
-      ;;
-    *)
-      echo "ERROR: Unknown command '${CMD}'." >&2
-      return 2
       ;;
   esac
 }
@@ -288,10 +357,16 @@ if [ "${QUIET_MODE}" -eq 0 ]; then
   exit $?
 fi
 
-TEMP_LOG_DIR=""
 if [ -n "${CUSTOM_LOG_DIR}" ]; then
+  if resolve_sandbox 2>/dev/null; then
+    if ! assert_disjoint_paths "${LOG_DIR}" "${SANDBOX_ABS}" "log directory" "sandbox destination"; then
+      [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Refused --log-dir overlapping sandbox"
+      exit 2
+    fi
+  fi
   ensure_secure_dir "${LOG_DIR}" "log directory" || {
-    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Unable to secure --log-dir"; exit 2
+    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Unable to secure --log-dir"
+    exit 2
   }
 elif [ "${CMD}" = "clean" ]; then
   TEMP_LOG_DIR="$(mktemp -d "/tmp/${LAB_NAME}-clean.XXXXXX")"
@@ -303,12 +378,20 @@ else
     [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Refused unsafe default log directory"
     exit 2
   fi
+  if resolve_sandbox 2>/dev/null; then
+    if ! assert_disjoint_paths "${LOG_DIR}" "${SANDBOX_ABS}" "default log directory" "sandbox destination"; then
+      [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Refused log directory overlapping sandbox"
+      exit 2
+    fi
+  fi
   ensure_secure_dir "${LOG_DIR}" "default log directory" "${LOG_DIR_SENTINEL}" || {
-    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Unable to secure log directory"; exit 2
+    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Unable to secure log directory"
+    exit 2
   }
 fi
 
 LOG_FILE="${LOG_DIR}/${CMD}-$(date -u +'%Y%m%dT%H%M%SZ')-$$.log"
+(umask 0077 && : >"${LOG_FILE}")
 set +e
 (
   set -euo pipefail
@@ -323,19 +406,20 @@ if [ "${RUN_RC}" -eq 0 ]; then
   [ -n "${RAW_SUMMARY}" ] || RAW_SUMMARY="${CMD} completed successfully"
   if [ -n "${TEMP_LOG_DIR}" ]; then
     rm -rf -- "${TEMP_LOG_DIR}"
+    TEMP_LOG_DIR=""
     LOG_FILE=""
   fi
   if [ "${JSON_MODE}" -eq 1 ]; then
     ESC_CMD="$(json_escape "${CMD}")"
-    ESC_SUM="$(json_escape "$(printf '%s' "${RAW_SUMMARY}" | head -c 240)")"
+    ESC_SUM="$(json_escape "$(printf '%s' "${RAW_SUMMARY}" | LC_ALL=C head -c 240)")"
     if [ -n "${LOG_FILE}" ]; then
       ESC_LOG="$(json_escape "${LOG_FILE}")"
       PAYLOAD="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":true,"status":"PASS","command":"%s","exit_code":0,"duration_seconds":%d,"summary":"%s","log_path":"%s"}' \
         "${LAB_NAME}" "${ESC_CMD}" "${SECONDS}" "${ESC_SUM}" "${ESC_LOG}")"
-      if [ "${#PAYLOAD}" -gt 2040 ]; then
-        ESC_SUM="$(json_escape "$(printf '%s' "${RAW_SUMMARY}" | head -c 120)")"
-        PAYLOAD="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":true,"status":"PASS","command":"%s","exit_code":0,"duration_seconds":%d,"summary":"%s","log_path":"%s"}' \
-          "${LAB_NAME}" "${ESC_CMD}" "${SECONDS}" "${ESC_SUM}" "${ESC_LOG}")"
+      if [ "$(utf8_byte_len "${PAYLOAD}")" -gt 2040 ]; then
+        ESC_SUM="$(json_escape "$(printf '%s' "${RAW_SUMMARY}" | LC_ALL=C head -c 120)")"
+        PAYLOAD="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":true,"status":"PASS","command":"%s","exit_code":0,"duration_seconds":%d,"summary":"%s"}' \
+          "${LAB_NAME}" "${ESC_CMD}" "${SECONDS}" "${ESC_SUM}")"
       fi
       printf '%s\n' "${PAYLOAD}"
     else
@@ -348,17 +432,21 @@ if [ "${RUN_RC}" -eq 0 ]; then
   exit 0
 fi
 
-RAW_TAIL="$(tail -n "${TAIL_LINES}" "${LOG_FILE}" | strip_ansi | tail -c 4096)"
+RAW_TAIL="$(tail -n "${TAIL_LINES}" "${LOG_FILE}" | strip_ansi | LC_ALL=C tail -c 4096)"
 if [ "${JSON_MODE}" -eq 1 ]; then
   ESC_CMD="$(json_escape "${CMD}")"
   ESC_LOG="$(json_escape "${LOG_FILE}")"
   TAIL_BUDGET=4096
   while true; do
-    BOUNDED_TAIL="$(printf '%s' "${RAW_TAIL}" | tail -c "${TAIL_BUDGET}")"
+    BOUNDED_TAIL="$(printf '%s' "${RAW_TAIL}" | LC_ALL=C tail -c "${TAIL_BUDGET}")"
     ESC_TAIL="$(json_escape "${BOUNDED_TAIL}")"
     PAYLOAD="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":false,"status":"FAIL","command":"%s","exit_code":%d,"duration_seconds":%d,"summary":"%s failed (exit %d)","log_path":"%s","tail":"%s"}' \
       "${LAB_NAME}" "${ESC_CMD}" "${RUN_RC}" "${SECONDS}" "${ESC_CMD}" "${RUN_RC}" "${ESC_LOG}" "${ESC_TAIL}")"
-    if [ "${#PAYLOAD}" -le 8191 ] || [ "${TAIL_BUDGET}" -le 128 ]; then
+    if [ "$(utf8_byte_len "${PAYLOAD}")" -le 8191 ] || [ "${TAIL_BUDGET}" -le 128 ]; then
+      if [ "$(utf8_byte_len "${PAYLOAD}")" -gt 8191 ]; then
+        PAYLOAD="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":false,"status":"FAIL","command":"%s","exit_code":%d,"duration_seconds":%d,"summary":"%s failed (exit %d)","tail":"%s"}' \
+          "${LAB_NAME}" "${ESC_CMD}" "${RUN_RC}" "${SECONDS}" "${ESC_CMD}" "${RUN_RC}" "${ESC_TAIL}")"
+      fi
       printf '%s\n' "${PAYLOAD}"
       break
     fi

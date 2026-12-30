@@ -1,1 +1,8 @@
-{"schema_version":"1.0.0","scenario":"01-virgin-stateless-topology","target":"ops-11x","expected_status":"PASS"}
+{
+  "schema_version": "1.0.0",
+  "scenario": "01-virgin-stateless-topology",
+  "target": "ops-11x",
+  "expected_status": "PASS",
+  "expected_verdict": "GO",
+  "expected_live_mutations": 0
+}

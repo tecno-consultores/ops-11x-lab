@@ -2,5 +2,8 @@
   "schema_version": "1.0.0",
   "scenario": "08-v210-security-hardening-and-round1-contracts",
   "target": "ops-11x",
-  "expected_status": "PASS"
+  "expected_status": "PASS",
+  "expected_release": "v2.1.0",
+  "expected_frozen_artifacts_count": 9,
+  "expected_mcp_tools_ceiling": 9
 }

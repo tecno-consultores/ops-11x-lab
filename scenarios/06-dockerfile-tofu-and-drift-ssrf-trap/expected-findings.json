@@ -1,1 +1,12 @@
-{"schema_version":"1.0.0","scenario":"06-dockerfile-tofu-and-drift-ssrf-trap","target":"ops-11x","expected_status":"PASS"}
+{
+  "schema_version": "1.0.0",
+  "scenario": "06-dockerfile-tofu-and-drift-ssrf-trap",
+  "target": "ops-11x",
+  "expected_status": "PASS",
+  "expected_pinned_binaries_count": 22,
+  "expected_drift_rules": [
+    "OPS-DRIFT-TLS",
+    "OPS-DRIFT-HTTP",
+    "OPS-DRIFT-HSTS"
+  ]
+}

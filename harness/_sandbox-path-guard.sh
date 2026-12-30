@@ -57,6 +57,30 @@ _check_no_symlink_segments() {
   return 0
 }
 
+# Usage: verify_lab_sentinel <dir> <sentinel_name>
+verify_lab_sentinel() {
+  local target="$1"
+  local sentinel="$2"
+  local spath="${target}/${sentinel}"
+  [ -d "${target}" ] && [ ! -L "${target}" ] && [ -O "${target}" ] || return 1
+  [ -f "${spath}" ] && [ ! -L "${spath}" ] && [ -O "${spath}" ] || return 1
+  grep -Fqx 'lab=ops-11x-lab' "${spath}" 2>/dev/null
+}
+
+# Usage: assert_disjoint_paths <path_a> <path_b> <label_a> <label_b>
+assert_disjoint_paths() {
+  local a b la lb
+  a="$(_normalize_abs_path "$1")"
+  b="$(_normalize_abs_path "$2")"
+  la="$3"
+  lb="$4"
+  if [ "${a}" = "${b}" ] || [[ "${a}" == "${b}/"* ]] || [[ "${b}" == "${a}/"* ]]; then
+    echo "ERROR: ${la} ('${a}') must not overlap ${lb} ('${b}')" >&2
+    return 1
+  fi
+  return 0
+}
+
 # Usage: ensure_secure_dir <path> <label> [sentinel_name]
 ensure_secure_dir() {
   local target="$1"
@@ -71,23 +95,43 @@ ensure_secure_dir() {
     echo "ERROR: Refusing non-directory ${label}: '${target}'" >&2
     return 1
   fi
-  if [ ! -d "${target}" ]; then
-    (umask 0077 && mkdir -p -- "${target}")
+
+  if [ -d "${target}" ]; then
+    if [ ! -O "${target}" ]; then
+      echo "ERROR: ${label} must be owned by current user: '${target}'" >&2
+      return 1
+    fi
+    # Anti-sentinel-hijack: refuse to claim a pre-existing non-empty foreign directory
+    if [ -n "${sentinel}" ] && ! verify_lab_sentinel "${target}" "${sentinel}"; then
+      local entries
+      entries="$(ls -A "${target}" 2>/dev/null || true)"
+      if [ -n "${entries}" ]; then
+        echo "ERROR: Refusing to plant sentinel in pre-existing non-empty ${label}: '${target}'" >&2
+        return 1
+      fi
+    fi
+  else
+    (umask 0077 && mkdir -p -- "${target}") || return 1
   fi
+
   if [ ! -d "${target}" ] || [ -L "${target}" ] || [ ! -O "${target}" ]; then
     echo "ERROR: ${label} must be an owned non-symlink directory: '${target}'" >&2
     return 1
   fi
-  chmod 0700 "${target}"
+  chmod 0700 "${target}" || return 1
+
   if [ -n "${sentinel}" ]; then
     local spath="${target}/${sentinel}"
-    if [ -L "${spath}" ]; then
-      echo "ERROR: Refusing symlink sentinel '${spath}'" >&2
-      return 1
+    if [ -e "${spath}" ] || [ -L "${spath}" ]; then
+      if [ -L "${spath}" ] || [ ! -f "${spath}" ] || [ ! -O "${spath}" ]; then
+        echo "ERROR: Refusing unsafe sentinel path '${spath}'" >&2
+        return 1
+      fi
     fi
-    (umask 0077 && printf 'lab=ops-11x-lab\nuid=%s\n' "$(id -u)" >"${spath}")
-    chmod 0600 "${spath}"
+    (umask 0077 && printf 'lab=ops-11x-lab\nuid=%s\n' "$(id -u)" >"${spath}") || return 1
+    chmod 0600 "${spath}" || return 1
   fi
+  return 0
 }
 
 # Usage: resolve_and_validate_sandbox_dest <raw_path> <lab_root> <out_var> [label]
@@ -106,8 +150,8 @@ resolve_and_validate_sandbox_dest() {
   norm="$(_normalize_abs_path "${raw}")"
 
   local canon_tmp canon_lab
-  canon_tmp="$(cd -P /tmp && pwd)"
-  canon_lab="$(cd -P "${lab_root}" && pwd)"
+  canon_tmp="$(cd -P /tmp && pwd)" || return 1
+  canon_lab="$(cd -P "${lab_root}" && pwd)" || return 1
 
   if [ -z "${norm}" ] || [ "${norm}" = "/" ] || [ "${norm}" = "/tmp" ] || [ "${norm}" = "${canon_tmp}" ] || [ "${norm}" = "${HOME:-}" ] || [ "${norm}" = "${lab_root}" ] || [ "${norm}" = "${canon_lab}" ]; then
     echo "ERROR: Refusing unsafe ${label}: '${raw}'" >&2
@@ -150,7 +194,7 @@ resolve_and_validate_sandbox_dest() {
   fi
 
   local probe="${resolved}"
-  while [ "${probe}" != "/" ] && [ ! -e "${probe}" ]; do
+  while [ "${probe}" != "/" ] && [ ! -e "${probe}" ] && [ ! -L "${probe}" ]; do
     probe="${probe%/*}"
     [ -n "${probe}" ] || probe="/"
   done
@@ -158,14 +202,15 @@ resolve_and_validate_sandbox_dest() {
     echo "ERROR: Refusing symlink ancestor '${probe}' in ${label}: '${raw}'" >&2
     return 1
   fi
-  local dir_to_resolve="${probe}"
-  if [ ! -d "${dir_to_resolve}" ]; then
-    dir_to_resolve="${dir_to_resolve%/*}"
-    [ -n "${dir_to_resolve}" ] || dir_to_resolve="/"
+  if [ ! -d "${probe}" ]; then
+    echo "ERROR: Refusing non-directory ancestor '${probe}' in ${label}: '${raw}'" >&2
+    return 1
   fi
 
   local canon_existing
-  canon_existing="$(cd -P "${dir_to_resolve}" && pwd)"
+  canon_existing="$(cd -P "${probe}" && pwd)" || return 1
+  [ -n "${canon_existing}" ] || return 1
+
   if [ "${allow_kind}" = "tmp" ]; then
     if [ "${canon_existing}" != "${canon_tmp}" ] && [[ "${canon_existing}" != "${canon_tmp}/"* ]]; then
       echo "ERROR: Resolved ${label} escapes ${canon_tmp}: '${canon_existing}'" >&2
@@ -198,10 +243,10 @@ validate_log_dir_dest() {
   norm="$(_normalize_abs_path "${raw}")"
 
   local canon_tmp canon_lab canon_up=""
-  canon_tmp="$(cd -P /tmp && pwd)"
-  canon_lab="$(cd -P "${lab_root}" && pwd)"
+  canon_tmp="$(cd -P /tmp && pwd)" || return 1
+  canon_lab="$(cd -P "${lab_root}" && pwd)" || return 1
   if [ -d "${upstream_abs}" ]; then
-    canon_up="$(cd -P "${upstream_abs}" && pwd)"
+    canon_up="$(cd -P "${upstream_abs}" && pwd)" || return 1
   else
     canon_up="$(_normalize_abs_path "${upstream_abs}")"
   fi
@@ -211,9 +256,18 @@ validate_log_dir_dest() {
     return 1
   fi
 
-  # Check every path component for symlinks starting from /
-  local rel_from_root="${norm#/}"
-  _check_no_symlink_segments "/" "${rel_from_root}" "${label}" "${raw}" || return 1
+  # Normalize /tmp/* onto canon_tmp before checking symlink segments (handles /tmp -> /private/tmp)
+  local walk_base="/" walk_rel="${norm#/}"
+  if [[ "${norm}" == /tmp/* ]]; then
+    walk_base="${canon_tmp}"
+    walk_rel="${norm#/tmp/}"
+    norm="${canon_tmp}/${walk_rel}"
+  elif [[ "${norm}" == "${canon_tmp}/"* ]]; then
+    walk_base="${canon_tmp}"
+    walk_rel="${norm#"${canon_tmp}/"}"
+  fi
+
+  _check_no_symlink_segments "${walk_base}" "${walk_rel}" "${label}" "${raw}" || return 1
 
   if [ -e "${norm}" ] && [ ! -d "${norm}" ]; then
     echo "ERROR: Refusing non-directory ${label}: '${norm}'" >&2
@@ -221,24 +275,36 @@ validate_log_dir_dest() {
   fi
 
   local probe="${norm}"
-  while [ "${probe}" != "/" ] && [ ! -e "${probe}" ]; do
+  while [ "${probe}" != "/" ] && [ ! -e "${probe}" ] && [ ! -L "${probe}" ]; do
     probe="${probe%/*}"
     [ -n "${probe}" ] || probe="/"
   done
+  if [ -L "${probe}" ]; then
+    echo "ERROR: Refusing symlink ancestor '${probe}' in ${label}: '${raw}'" >&2
+    return 1
+  fi
+  if [ ! -d "${probe}" ]; then
+    echo "ERROR: Refusing non-directory ancestor '${probe}' in ${label}: '${raw}'" >&2
+    return 1
+  fi
+
   local canon_existing
-  canon_existing="$(cd -P "${probe}" && pwd)"
+  canon_existing="$(cd -P "${probe}" && pwd)" || return 1
+  [ -n "${canon_existing}" ] || return 1
+
   local suffix="${norm#"${probe}"}"
   local resolved="${canon_existing}${suffix}"
   resolved="$(_normalize_abs_path "${resolved}")"
+  if [ -n "${suffix#/}" ]; then
+    _check_no_symlink_segments "${canon_existing}" "${suffix#/}" "${label}" "${raw}" || return 1
+  fi
 
   # Enforce Zero-Footprint: strictly outside lab_root and upstream_abs
-  if [ "${resolved}" = "${canon_lab}" ] || [[ "${resolved}" == "${canon_lab}/"* ]] || [ "${norm}" = "${lab_root}" ] || [[ "${norm}" == "${lab_root}/"* ]]; then
-    echo "ERROR: ${label} must be outside lab repo '${canon_lab}': '${raw}'" >&2
-    return 1
-  fi
-  if [ -n "${canon_up}" ] && { [ "${resolved}" = "${canon_up}" ] || [[ "${resolved}" == "${canon_up}/"* ]] || [ "${norm}" = "${upstream_abs}" ] || [[ "${norm}" == "${upstream_abs}/"* ]]; }; then
-    echo "ERROR: ${label} must be outside upstream repo '${canon_up}': '${raw}'" >&2
-    return 1
+  assert_disjoint_paths "${resolved}" "${canon_lab}" "${label}" "lab repo" || return 1
+  assert_disjoint_paths "${norm}" "${lab_root}" "${label}" "lab repo" || return 1
+  if [ -n "${canon_up}" ]; then
+    assert_disjoint_paths "${resolved}" "${canon_up}" "${label}" "upstream repo" || return 1
+    assert_disjoint_paths "${norm}" "${upstream_abs}" "${label}" "upstream repo" || return 1
   fi
 
   printf -v "${out_var}" '%s' "${resolved}"

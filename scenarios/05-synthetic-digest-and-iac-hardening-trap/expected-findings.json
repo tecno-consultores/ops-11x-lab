@@ -1,1 +1,19 @@
-{"schema_version":"1.0.0","scenario":"05-synthetic-digest-and-iac-hardening-trap","target":"ops-11x","expected_status":"PASS"}
+{
+  "schema_version": "1.0.0",
+  "scenario": "05-synthetic-digest-and-iac-hardening-trap",
+  "target": "ops-11x",
+  "expected_status": "PASS",
+  "expected_rules": [
+    "OPS-IMG-SYNTHETIC-DIGEST",
+    "OPS-CNT-001",
+    "OPS-CNT-002",
+    "OPS-EXP-001",
+    "OPS-SOC-001"
+  ],
+  "forbidden_sec06_keys": [
+    "snippet",
+    "contextRegion",
+    "contents",
+    "rendered"
+  ]
+}

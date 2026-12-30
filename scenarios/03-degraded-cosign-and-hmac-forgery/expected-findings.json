@@ -1,1 +1,8 @@
-{"schema_version":"1.0.0","scenario":"03-degraded-cosign-and-hmac-forgery","target":"ops-11x","expected_status":"PASS"}
+{
+  "schema_version": "1.0.0",
+  "scenario": "03-degraded-cosign-and-hmac-forgery",
+  "target": "ops-11x",
+  "expected_status": "PASS",
+  "expected_verdict": "NO_GO",
+  "expected_cosign_error_substring": "neither OPS11X_COSIGN_PUBLIC_KEY nor"
+}

@@ -1,1 +1,12 @@
-{"schema_version":"1.0.0","scenario":"04-degraded-dr-self-attestation-trap","target":"ops-11x","expected_status":"PASS"}
+{
+  "schema_version": "1.0.0",
+  "scenario": "04-degraded-dr-self-attestation-trap",
+  "target": "ops-11x",
+  "expected_status": "PASS",
+  "expected_verdict": "NO_GO",
+  "expected_blocker_substrings": [
+    "bare backup_verified=true is rejected fail-closed",
+    "stale (>24h)",
+    "dry_run=true"
+  ]
+}

@@ -12,7 +12,8 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --dest)
       [ "$#" -ge 2 ] || {
-        echo "ERROR: --dest requires a path argument" >&2; exit 2
+        echo "ERROR: --dest requires a path argument" >&2
+        exit 2
       }
       DEST="$2"
       shift 2
@@ -39,8 +40,8 @@ if [ -e "${NORM_DEST}" ] || [ -L "${NORM_DEST}" ]; then
     echo "ERROR: Refusing to clean non-owned or non-directory path: '${NORM_DEST}'" >&2
     exit 2
   fi
-  if [ ! -f "${NORM_DEST}/${SANDBOX_SENTINEL}" ] || [ -L "${NORM_DEST}/${SANDBOX_SENTINEL}" ]; then
-    echo "ERROR: Refusing to clean directory without lab sentinel '${SANDBOX_SENTINEL}': '${NORM_DEST}'" >&2
+  if ! verify_lab_sentinel "${NORM_DEST}" "${SANDBOX_SENTINEL}"; then
+    echo "ERROR: Refusing to clean directory without verified lab sentinel '${SANDBOX_SENTINEL}': '${NORM_DEST}'" >&2
     exit 2
   fi
   rm -rf -- "${NORM_DEST}"
