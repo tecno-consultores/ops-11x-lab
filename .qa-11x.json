@@ -1,10 +1,24 @@
 {
-  "schema_version": "1.0",
+  "schemaVersion": 3,
   "standard": "QA-11X v3.24",
   "tier": "enterprise",
+  "tierConfirmedByUser": true,
+  "lang": "en",
+  "stacks": [
+    "python",
+    "bash-scripts"
+  ],
+  "requireFeatureSpecs": false,
+  "ruleZeroEphemeralDocker": true,
   "role": "ground-truth-lab",
   "target_repo": "../ops-11x",
   "docker_only": true,
   "max_concurrent_containers": 1,
-  "zero_footprint": true
+  "zero_footprint": true,
+  "governanceDocs": {
+    "CHANGELOG.md": "enabled",
+    "TESTING.md": "enabled",
+    "SECURITY.md": "enabled",
+    "architecture/ops-11x-lab.calm.json": "enabled"
+  }
 }

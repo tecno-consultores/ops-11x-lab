@@ -1,28 +1,32 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Copies immutable lab scenarios into a disposable sandbox under /tmp (Zero-Footprint guarantee).
+# Copies immutable lab scenarios into a disposable UID-namespaced 0700 sandbox under /tmp (Zero-Footprint guarantee).
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LAB_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-LAB_NAME="$(basename "${LAB_ROOT}")"
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LAB_ROOT="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+LAB_NAME="ops-11x-lab"
 SCENARIOS_ROOT="${LAB_ROOT}/scenarios"
-DEST="/tmp/${LAB_NAME}-sandbox"
+DEST="/tmp/${LAB_NAME}-sandbox-$(id -u)"
 SELECTED_SCENARIO=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dest)
-      [ "$#" -ge 2 ] || { echo "ERROR: --dest requires a path argument" >&2; exit 2; }
+      [ "$#" -ge 2 ] || {
+        echo "ERROR: --dest requires a path argument" >&2; exit 2
+      }
       DEST="$2"
       shift 2
       ;;
     --scenario)
-      [ "$#" -ge 2 ] || { echo "ERROR: --scenario requires a scenario directory name" >&2; exit 2; }
+      [ "$#" -ge 2 ] || {
+        echo "ERROR: --scenario requires a scenario directory name" >&2; exit 2
+      }
       SELECTED_SCENARIO="$2"
       shift 2
       ;;
-    -h|--help)
+    -h | --help)
       echo "Usage: spawn-sandbox.sh [--dest <path>] [--scenario <scenario-dir-name>]"
       exit 0
       ;;
@@ -33,12 +37,12 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-# shellcheck source=_sandbox-path-guard.sh
+# shellcheck source=harness/_sandbox-path-guard.sh
 source "${SCRIPT_DIR}/_sandbox-path-guard.sh"
 
 NORM_DEST=""
-resolve_and_validate_sandbox_dest "${DEST}" "${LAB_ROOT}" NORM_DEST "sandbox destination" || exit 1
-mkdir -p "${NORM_DEST}"
+resolve_and_validate_sandbox_dest "${DEST}" "${LAB_ROOT}" NORM_DEST "sandbox destination" || exit 2
+ensure_secure_dir "${NORM_DEST}" "sandbox destination" "${SANDBOX_SENTINEL}" || exit 2
 
 validate_scenario_name() {
   local name="$1"
@@ -57,8 +61,12 @@ spawn_one() {
   validate_scenario_name "${name}"
   local src="${SCENARIOS_ROOT}/${name}"
   local dst="${NORM_DEST}/${name}"
-  [ -d "${src}" ] || { echo "ERROR: Scenario not found: '${name}'" >&2; exit 1; }
-  [ -f "${src}/expected-findings.json" ] || { echo "ERROR: Missing expected-findings.json in '${name}'" >&2; exit 1; }
+  [ ! -L "${src}" ] && [ -d "${src}" ] || {
+    echo "ERROR: Scenario not found: '${name}'" >&2; exit 1
+  }
+  [ ! -L "${src}/expected-findings.json" ] && [ -f "${src}/expected-findings.json" ] || {
+    echo "ERROR: Missing expected-findings.json in '${name}'" >&2; exit 1
+  }
   rm -rf -- "${dst}"
   mkdir -p "${dst}"
   cp -a "${src}/." "${dst}/"
@@ -70,10 +78,12 @@ if [ -n "${SELECTED_SCENARIO}" ]; then
 else
   count=0
   for d in "${SCENARIOS_ROOT}"/*; do
-    [ -d "${d}" ] || continue
+    [ ! -L "${d}" ] && [ -d "${d}" ] || continue
     spawn_one "$(basename "${d}")"
     count=$((count + 1))
   done
-  [ "${count}" -gt 0 ] || { echo "ERROR: No scenarios found in ${SCENARIOS_ROOT}" >&2; exit 1; }
+  [ "${count}" -gt 0 ] || {
+    echo "ERROR: No scenarios found in ${SCENARIOS_ROOT}" >&2; exit 1
+  }
   echo "Spawned ${count} scenarios into ${NORM_DEST}"
 fi

@@ -1,7 +1,43 @@
-.sandbox/
+# SPDX-License-Identifier: MIT
+# QA-11X Ephemeral Governance & Local Cache Hygiene
+.agents/ACTIVE_TASK.md
+.agents/.qa-evidence.json
+.agents/.qa-11x-version
 .agents/.cache/
+.agents/backups/
+.agents/proposals/
+.agents/artifacts/
+.agents/tmp/
+.agents/mcp_config.json
+graphify-out/
+*.11x-backup
+*.11x-incoming
+.agents/**/*.bak
+
+# Lab runtime & reports
+.sandbox/
 reports/
 *.log
-.DS_Store
-node_modules/
+
+# Zero cleartext secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Python & Node caches
 __pycache__/
+*.py[cod]
+*$py.class
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+node_modules/
+
+# OS artifacts
+.DS_Store
+Thumbs.db

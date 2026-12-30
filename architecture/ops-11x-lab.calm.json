@@ -4,7 +4,7 @@
     {
       "qa-11x": {
         "standard": "QA-11X v3.24",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "project": "ops-11x-lab",
         "tier": "enterprise",
         "owner": "Tecno Consultores"
@@ -13,13 +13,13 @@
   ],
   "unique-id": "ops-11x-lab-architecture",
   "name": "ops-11x-lab Ground-Truth Verification Architecture",
-  "description": "Zero-footprint offline Ground-Truth laboratory exercising ops-11x (:ro) across 7 adversarial scenarios: virgin stateless deploy, signed stateful deploy with DR receipt, Cosign/HMAC forgery fail-closed, DR self-attestation rejection, synthetic digest/IaC trap, pinned Dockerfile + drift SSRF, and v2.0.0 simplified hybrid stack + verify-deploy.",
+  "description": "Zero-footprint offline Ground-Truth laboratory exercising ops-11x (:ro) across 8 adversarial scenarios: virgin stateless deploy, signed stateful deploy with DR receipt, Cosign/HMAC forgery fail-closed, DR self-attestation rejection, synthetic digest/IaC trap, pinned Dockerfile + drift SSRF, v2.0.0 simplified hybrid stack + verify-deploy, and v2.1.0 security hardening + freeze contracts.",
   "nodes": [
     {
       "unique-id": "lab-orchestrator",
       "node-type": "actor",
       "name": "Host Bash Rule-Zero Orchestrator",
-      "description": "Serialized host runner enforcing QA_MAX_CONCURRENT_CONTAINERS=1 and Dual-UX JSON output.",
+      "description": "Serialized host runner enforcing QA_MAX_CONCURRENT_CONTAINERS=1, UID-namespaced sandbox containment, external 0700 host logs, and bounded Dual-UX JSON output.",
       "interfaces": [
         {
           "unique-id": "cli-runner"
@@ -47,7 +47,7 @@
       "unique-id": "upstream-ops11x",
       "node-type": "system",
       "name": "Sibling ops-11x Repository (:ro)",
-      "description": "Immutable read-only mount of ../ops-11x with .env* masked via /dev/null.",
+      "description": "Immutable read-only mount of ../ops-11x with recursive .env* permission guard and /dev/null masking.",
       "interfaces": [
         {
           "unique-id": "posix-ro"
@@ -57,8 +57,8 @@
     {
       "unique-id": "disposable-sandbox",
       "node-type": "database",
-      "name": "Disposable /tmp/ops-11x-lab-sandbox",
-      "description": "Ephemeral topologies, receipts, attestations, and 0600 logs purged by clean-sandbox.sh.",
+      "name": "Disposable /tmp/ops-11x-lab-sandbox-<uid>",
+      "description": "UID-namespaced 0700 ephemeral topologies, receipts, and attestations tagged with sentinel and purged by clean-sandbox.sh.",
       "interfaces": [
         {
           "unique-id": "posix-tmp"
@@ -109,7 +109,7 @@
     },
     {
       "unique-id": "rel-verifier-sandbox",
-      "description": "Verifier stores ephemeral fixtures strictly in /tmp sandbox.",
+      "description": "Verifier stores ephemeral fixtures strictly in UID-namespaced /tmp sandbox.",
       "relationship-type": {
         "connects": {
           "source": {
@@ -130,7 +130,8 @@
   ],
   "controls": {
     "rule-zero-isolation": {
-      "description": "Non-root, read-only rootfs, cap_drop ALL, network none, 0 docker.sock.",
+      "enabled": true,
+      "description": "Non-root, read-only rootfs, cap_drop ALL, network none, 0 docker.sock, external host logs.",
       "requirements": [
         {
           "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
@@ -138,10 +139,20 @@
             "control-id": "ops-11x-lab:rule-zero-isolation"
           }
         }
+      ],
+      "nodes": [
+        "lab-orchestrator",
+        "ephemeral-verifier",
+        "disposable-sandbox"
+      ],
+      "relationships": [
+        "rel-orch-verifier",
+        "rel-verifier-sandbox"
       ]
     },
     "zero-footprint-ro": {
-      "description": "Upstream repo mounted :ro with .env* permission guard and /dev/null masking.",
+      "enabled": true,
+      "description": "Upstream repo mounted :ro with recursive .env* permission guard and /dev/null masking.",
       "requirements": [
         {
           "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
@@ -149,6 +160,14 @@
             "control-id": "ops-11x-lab:zero-footprint-ro"
           }
         }
+      ],
+      "nodes": [
+        "lab-orchestrator",
+        "ephemeral-verifier",
+        "upstream-ops11x"
+      ],
+      "relationships": [
+        "rel-verifier-upstream"
       ]
     }
   }
