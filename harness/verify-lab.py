@@ -578,8 +578,13 @@ def _check_packaging_and_ci_gate_contracts() -> None:
     ):
         text = (UPSTREAM / rel).read_text(encoding="utf-8")
         expect(
-            "sinfallas/base-ops-11x:2.1.0@sha256:" in text,
-            f"{rel} must pin sinfallas/base-ops-11x:2.1.0@sha256",
+            bool(
+                re.search(
+                    r"sinfallas/base-ops-11x:2\.1\.\d+@sha256:[0-9a-f]{64}",
+                    text,
+                )
+            ),
+            f"{rel} must pin sinfallas/base-ops-11x:2.1.x@sha256:<64-hex>",
         )
         expect(
             '--dr-receipt "${OPS11X_DR_RECEIPT_PATH}" --backup-verified' in text,

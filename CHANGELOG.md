@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-30
+
 ### Security & Hardening (Convergence Loop Round 3 — Lock Serialization, `Makefile` & Docs)
 - **Rule Zero Concurrency & Lock Safety (`HIGH-1`, `MEDIUM-4/5/7`):** Added `validate_lock_file_dest()` in `harness/_sandbox-path-guard.sh` (strictly `/tmp/*.lock` outside both repos, no symlinks, no `:` in paths) and `with_lab_lock()` in `harness/run-lab.sh` (append-only `>>`, never `O_TRUNC`, never unlinked) acquired *before* any sandbox spawn, container run, or cleanup across `sandbox`, `scenario`, `all`, and `clean`; failed closed on unreadable (`0000`) pre-existing directories in `ensure_secure_dir()`; validated `LAB_DEFAULT_LOG_DIR` in `clean_default_logs()`; omitted deleted `TEMP_LOG_DIR` `log_path` on failing `clean`; tightened `SEC-01` bitmask to `07177` and anchored the `@sha256:` image regex; harmonized `spawn-sandbox.sh` unknown-scenario exit code to `2`; removed unreachable `help` arm in `dispatch()`.
 - **`Makefile`, Verifier & Docs (`MEDIUM-1/2/3/6`, `LOW-1..8`):** Hardened `Makefile` with `.NOTPARALLEL:`, `--cpus`/`--memory`/`--pids-limit`, `QA_UID != 0`, `@sha256:` preflight, `flock` serialization, scoped `../ops-11x/engine:ro` mount + `SEC-01` check, and explicit `radon` variable assignment so non-zero exit codes never get swallowed; fixed `fresh_work_dir()` symlink/file unlinking before `shutil.rmtree()` and tightened Scenario 03/04 assertions in `harness/_lab_common.py`; enforced required `jq` RFC 8259 JSON verification + added BATS regressions for `flock`, `0000` dirs, `clean` fail JSON, and unsafe `LAB_LOCK_FILE`/`LAB_DEFAULT_LOG_DIR`; added QA-11X thin-repo connector to `AGENTS.md` and synced `llms.txt` (`8 Scenarios`), `README.md`, `TESTING.md`, and `SECURITY.md`.
