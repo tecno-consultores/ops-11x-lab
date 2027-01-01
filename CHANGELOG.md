@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.2.1] - 2027-01-01
+
+### Maintenance & Governance
+- Aligned `.qa-11x.json` and `architecture/ops-11x-lab.calm.json` standard metadata to `QA-11X v3.30` and re-certified all `8/8` offline Ground-Truth scenarios against `ops-11x v2.1.2`.
+
 ## [1.2.0] - 2026-12-30
 
 ### Security & Hardening (Convergence Loop Round 3 — Lock Serialization, `Makefile` & Docs)
